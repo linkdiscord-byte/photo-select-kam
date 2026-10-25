@@ -12,7 +12,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": []
+    "icon": [
+      "icons/icon.ico"
+    ]
   },
   "app": {
     "windows": [{ "title": "PhotoSelect AI", "width": 1200, "height": 800 }]
