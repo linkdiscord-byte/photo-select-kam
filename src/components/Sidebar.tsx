@@ -17,13 +17,13 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
     const isTauri = typeof window !== 'undefined' && (window as any).__TAURI__;
 
     if (!isTauri) {
-      alert('Tauri API is not available in browser preview. Please run via "npm run tauri dev" locally.');
+      alert('This feature only works in the desktop application.');
       return;
     }
 
     setIsLoading(true);
     try {
-      // Dynamic imports to avoid build-time errors in browser preview
+      // Dynamic imports to ensure compatibility with Tauri 2 and avoid Vite errors
       const { open } = await import('@tauri-apps/plugin-dialog');
       const { invoke } = await import('@tauri-apps/api/core');
       
@@ -35,6 +35,7 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
 
       if (typeof selected === 'string') {
         setSelectedFolder(selected);
+        // Invoke the backend Rust command 'get_photos'
         const photos: PhotoItem[] = await invoke('get_photos', { folderPath: selected });
         onPhotosLoaded(photos);
       }
@@ -67,7 +68,7 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
       </div>
 
       <div className="mt-auto space-y-3 border-t border-neutral-800 pt-4">
-        {/* Placeholder status items */}
+        {/* Status items */}
       </div>
     </aside>
   );

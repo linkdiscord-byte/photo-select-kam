@@ -1,16 +1,25 @@
-
 [package]
-name = "photo-select-kam"
-version = "0.0.0"
-description = "PhotoSelect AI"
+name = "photo-select-ai"
+version = "0.1.0"
+description = "PhotoSelect AI Desktop"
 authors = ["you"]
 edition = "2021"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.0.0", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-fs = "2"
-serde = { version = "1", features = ["derive"] }
+tauri = { version = "2.0.0", features = [] }
+tauri-plugin-dialog = "2.0.0"
+tauri-plugin-fs = "2.0.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.dev]
+incremental = true
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
