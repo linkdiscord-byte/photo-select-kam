@@ -30,7 +30,7 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Install JavaScript dependencies
-        run: npm ci
+        run: npm install
 
       - name: Build Windows installers
         run: npm run tauri -- build
