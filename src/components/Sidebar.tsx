@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { Loader2, FolderOpen } from 'lucide-react';
 
 interface PhotoItem {
@@ -11,14 +11,11 @@ interface PhotoItem {
 export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: PhotoItem[]) => void }) {
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [isTauri, setIsTauri] = useState(false);
 
-  useEffect(() => {
-    // Check if we are running in a Tauri environment
-    setIsTauri(typeof window !== 'undefined' && !!(window as any).__TAURI__);
-  }, []);
+  const handleOpenFolder = async () => {
+    // Check if running in Tauri environment
+    const isTauri = typeof window !== 'undefined' && (window as any).__TAURI__;
 
-  const handlePickFolder = async () => {
     if (!isTauri) {
       alert('This feature is only available in the native Windows application.');
       return;
@@ -26,10 +23,11 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
 
     setIsLoading(true);
     try {
-      // Import Tauri v2 plugins dynamically
+      // Import Tauri v2 plugins dynamically to prevent browser build errors
       const { open } = await import('@tauri-apps/plugin-dialog');
       const { invoke } = await import('@tauri-apps/api/core');
       
+      // Official folder picker implementation
       const selected = await open({
         directory: true,
         multiple: false,
@@ -57,7 +55,7 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
       
       <div className="mb-8">
         <button 
-          onClick={handlePickFolder}
+          onClick={handleOpenFolder}
           disabled={isLoading}
           className="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 px-4 rounded flex items-center justify-center gap-2 disabled:bg-neutral-700"
         >
