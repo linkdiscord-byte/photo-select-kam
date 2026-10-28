@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Loader2, FolderOpen } from 'lucide-react';
 
 interface PhotoItem {
@@ -11,23 +11,25 @@ interface PhotoItem {
 export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: PhotoItem[]) => void }) {
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isTauri, setIsTauri] = useState(false);
+
+  useEffect(() => {
+    // Check if we are running in a Tauri environment
+    setIsTauri(typeof window !== 'undefined' && !!(window as any).__TAURI__);
+  }, []);
 
   const handlePickFolder = async () => {
-    // Check if running in Tauri environment
-    const isTauri = typeof window !== 'undefined' && (window as any).__TAURI__;
-
     if (!isTauri) {
-      alert('This feature only works in the desktop application.');
+      alert('This feature is only available in the native Windows application.');
       return;
     }
 
     setIsLoading(true);
     try {
-      // Dynamic imports to ensure compatibility with Tauri 2
+      // Import Tauri v2 plugins dynamically
       const { open } = await import('@tauri-apps/plugin-dialog');
       const { invoke } = await import('@tauri-apps/api/core');
       
-      // Use official open function for folder selection
       const selected = await open({
         directory: true,
         multiple: false,
@@ -37,13 +39,13 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
       if (typeof selected === 'string') {
         setSelectedFolder(selected);
         
-        // Invoke backend command
+        // Invoke backend Rust command
         const photos: PhotoItem[] = await invoke('get_photos', { folderPath: selected });
         onPhotosLoaded(photos);
       }
     } catch (e) {
       console.error('Failed to open folder picker:', e);
-      alert('Tauri filesystem API error or folder access denied.');
+      alert('Error accessing folder. Please ensure you have appropriate permissions.');
     } finally {
       setIsLoading(false);
     }
