@@ -8,10 +8,21 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: a
   const [isLoading, setIsLoading] = useState(false);
 
   const handleOpenFolder = async () => {
-    console.log("DEBUG: Tombol ditekan");
+    // Check if running in Tauri environment
+    const isTauri = typeof window !== 'undefined' && (window as any).__TAURI__;
+
+    if (!isTauri) {
+      alert('This feature is only available in the native Windows application.');
+      return;
+    }
+
     setIsLoading(true);
     try {
-      console.log("DEBUG: Mencoba membuka dialog...");
+      // Import Tauri v2 plugins dynamically to prevent browser build errors
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const { invoke } = await import('@tauri-apps/api/core');
+      
+      // Official folder picker implementation
       const selected = await open({
         directory: true,
         multiple: false,
@@ -20,14 +31,15 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: a
       console.log("DEBUG: Dialog ditutup, hasil:", selected);
 
       if (typeof selected === 'string') {
-        console.log("DEBUG: Memanggil invoke...");
-        const photos = await invoke('get_photos', { folderPath: selected });
-        console.log("DEBUG: Berhasil invoke, data:", photos);
-        onPhotosLoaded(photos as any[]);
+        setSelectedFolder(selected);
+        
+        // Invoke backend Rust command
+        const photos: PhotoItem[] = await invoke('get_photos', { folderPath: selected });
+        onPhotosLoaded(photos);
       }
     } catch (e) {
-      console.error("DEBUG: ERROR TERJADI:", e);
-      alert('Error: ' + String(e));
+      console.error('Failed to open folder picker:', e);
+      alert('Error accessing folder. Please ensure you have appropriate permissions.');
     } finally {
       setIsLoading(false);
     }
@@ -35,9 +47,23 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: a
 
   return (
     <aside className="w-64 border-r border-neutral-800 bg-neutral-900 p-4 flex flex-col h-screen">
-      <button onClick={handleOpenFolder} className="bg-blue-600 p-2 text-white">
-        {isLoading ? 'Scanning...' : 'Open Photo Folder'}
-      </button>
+      <h1 className="text-xl font-bold mb-8 text-neutral-50">PhotoSelect AI</h1>
+      
+      <div className="mb-8">
+        <button 
+          onClick={handleOpenFolder}
+          disabled={isLoading}
+          className="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 px-4 rounded flex items-center justify-center gap-2 disabled:bg-neutral-700"
+        >
+          {isLoading ? <Loader2 size={18} className="animate-spin" /> : <FolderOpen size={18} />}
+          {isLoading ? 'Scanning...' : (selectedFolder ? 'Change Folder' : 'Open Photo Folder')}
+        </button>
+        {selectedFolder && (
+          <p className="text-xs text-neutral-400 mt-2 truncate" title={selectedFolder}>
+            {selectedFolder}
+          </p>
+        )}
+      </div>
     </aside>
   );
 }
