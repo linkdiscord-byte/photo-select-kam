@@ -23,10 +23,11 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
 
     setIsLoading(true);
     try {
-      // Dynamic imports to ensure compatibility with Tauri 2 and avoid Vite errors
+      // Dynamic imports to ensure compatibility with Tauri 2
       const { open } = await import('@tauri-apps/plugin-dialog');
       const { invoke } = await import('@tauri-apps/api/core');
       
+      // Use official open function for folder selection
       const selected = await open({
         directory: true,
         multiple: false,
@@ -35,7 +36,8 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
 
       if (typeof selected === 'string') {
         setSelectedFolder(selected);
-        // Invoke the backend Rust command 'get_photos'
+        
+        // Invoke backend command
         const photos: PhotoItem[] = await invoke('get_photos', { folderPath: selected });
         onPhotosLoaded(photos);
       }
@@ -65,10 +67,6 @@ export default function Sidebar({ onPhotosLoaded }: { onPhotosLoaded: (photos: P
             {selectedFolder}
           </p>
         )}
-      </div>
-
-      <div className="mt-auto space-y-3 border-t border-neutral-800 pt-4">
-        {/* Status items */}
       </div>
     </aside>
   );
