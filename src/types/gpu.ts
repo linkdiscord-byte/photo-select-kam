@@ -98,3 +98,81 @@ export interface GpuCompatibilityReport {
   onnxModelCompatible: boolean;
   vramManagementNote: string;
 }
+
+export interface HardwareMetricsSnapshot {
+  timestampMs: number;
+  cpuUtilizationPercent: number;
+  gpuUtilizationPercent: number | null;
+  gpuUtilizationSource: string;
+  gpuUtilizationAvailable: boolean;
+  gpuMemoryUsedMb: number | null;
+  gpuMemoryBudgetMb: number | null;
+  gpuMemoryTotalMb: number | null;
+  activeBackend: string;
+  activeProfileTier: string;
+  currentBatchSize: number;
+  inferenceVerified: boolean;
+  telemetryNote: string;
+}
+
+export interface PipelineStageTimings {
+  cr2DecodeMs: number;
+  jpegDecodeMs: number;
+  preprocessResizeMs: number;
+  tensorCreateMs: number;
+  cpuToGpuTransferMs: number;
+  gpuInferenceMs: number;
+  gpuToCpuTransferMs: number;
+  blurDetectionMs: number;
+  qualityScoringMs: number;
+  thumbnailEncodeMs: number;
+  similarityDetectionMs: number;
+  resultAggregationMs: number;
+  uiUpdateMs: number;
+}
+
+export interface PipelineProfileReport {
+  totalPhotos: number;
+  cr2Count: number;
+  standardCount: number;
+  failedCount: number;
+  totalWallMs: number;
+  avgMsPerPhoto: number;
+  photosPerSec: number;
+  cpuProcessingMs: number;
+  gpuInferenceTotalMs: number;
+  imageDecodingTotalMs: number;
+  activeBackend: string;
+  activeProfile: string;
+  batchSize: number;
+  workerThreads: number;
+  gpuBatchesExecuted: number;
+  gpuPhotosProcessed: number;
+  cpuFallbackPhotosProcessed: number;
+  bottleneckStage: string;
+  bottleneckSharePercent: number;
+  stages: PipelineStageTimings;
+}
+
+export interface BenchmarkBatchResult {
+  photoCount: number;
+  cr2Count: number;
+  jpegCount: number;
+  cpuWallMs: number;
+  cpuPhotosPerSec: number;
+  gpuWallMs: number;
+  gpuPhotosPerSec: number;
+  speedupFactor: number;
+  gpuBackendUsed: string;
+  gpuBatchSize: number;
+  cpuProfile: PipelineProfileReport;
+  gpuProfile: PipelineProfileReport;
+}
+
+export interface BenchmarkSuiteReport {
+  sourceLabel: string;
+  hardwareSummary: string;
+  results: BenchmarkBatchResult[];
+  notes: string;
+}
+

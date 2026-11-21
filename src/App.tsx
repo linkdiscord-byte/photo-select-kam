@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Gauge,
 } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import Gallery from './components/Gallery';
@@ -23,6 +24,7 @@ import PhotoPreviewModal from './components/PhotoPreviewModal';
 import LightroomSettingsModal from './components/LightroomSettingsModal';
 import LightroomConfirmModal from './components/LightroomConfirmModal';
 import GpuDiagnosticsModal from './components/GpuDiagnosticsModal';
+import PerformanceMonitorModal from './components/PerformanceMonitorModal';
 import {
   DEFAULT_THRESHOLDS,
   type FilterMode,
@@ -39,7 +41,12 @@ import {
   type LightroomTransferProgress,
   type LightroomTransferReport,
 } from './types/lightroom';
-import type { GpuCompatibilityReport } from './types/gpu';
+import type {
+  BenchmarkSuiteReport,
+  GpuCompatibilityReport,
+  HardwareMetricsSnapshot,
+  PipelineProfileReport,
+} from './types/gpu';
 
 export default function App() {
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
@@ -67,6 +74,20 @@ export default function App() {
   const [showGpuDiagnostics, setShowGpuDiagnostics] = useState(false);
   const [isTestingGpu, setIsTestingGpu] = useState(false);
   const [gpuError, setGpuError] = useState<string | null>(null);
+
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
+  const [isScanning, setIsScanning] = useState(false);
+  const [showPerformanceMonitor, setShowPerformanceMonitor] = useState(false);
+  const [hardwareTelemetry, setHardwareTelemetry] = useState<HardwareMetricsSnapshot | null>(
+    null,
+  );
+  const [lastPipelineProfile, setLastPipelineProfile] = useState<PipelineProfileReport | null>(
+    null,
+  );
+  const [benchmarkReport, setBenchmarkReport] = useState<BenchmarkSuiteReport | null>(null);
+  const [isRunningBenchmark, setIsRunningBenchmark] = useState(false);
+  const [workerCount, setWorkerCount] = useState<number>(0);
+  const [perfError, setPerfError] = useState<string | null>(null);
 
   const runningInTauri =
     isTauri() ||
@@ -120,22 +141,73 @@ export default function App() {
         if (!cancelled) setIsTestingGpu(false);
       });
 
-    let unlisten: (() => void) | undefined;
+    invoke<number>('get_scan_worker_count')
+      .then((count) => {
+        if (!cancelled) setWorkerCount(count);
+      })
+      .catch(() => {});
+
+    invoke<PipelineProfileReport | null>('get_last_pipeline_profile')
+      .then((prof) => {
+        if (!cancelled && prof) setLastPipelineProfile(prof);
+      })
+      .catch(() => {});
+
+    invoke<HardwareMetricsSnapshot>('get_hardware_telemetry')
+      .then((snap) => {
+        if (!cancelled) setHardwareTelemetry(snap);
+      })
+      .catch(() => {});
+
+    let unlistenTransfer: (() => void) | undefined;
     listen<LightroomTransferProgress>('lightroom-transfer-progress', (event) => {
       setTransferProgress(event.payload);
     })
       .then((fn) => {
-        unlisten = fn;
+        unlistenTransfer = fn;
       })
       .catch((err) => {
         console.warn('Failed to attach lightroom-transfer-progress listener:', err);
       });
 
+    let unlistenProfile: (() => void) | undefined;
+    listen<PipelineProfileReport>('pipeline-profile-update', (event) => {
+      setLastPipelineProfile(event.payload);
+    })
+      .then((fn) => {
+        unlistenProfile = fn;
+      })
+      .catch((err) => {
+        console.warn('Failed to attach pipeline-profile-update listener:', err);
+      });
+
     return () => {
       cancelled = true;
-      if (unlisten) unlisten();
+      if (unlistenTransfer) unlistenTransfer();
+      if (unlistenProfile) unlistenProfile();
     };
   }, [runningInTauri]);
+
+  useEffect(() => {
+    if (!runningInTauri) return;
+    let active = true;
+
+    const sampleNow = () => {
+      invoke<HardwareMetricsSnapshot>('get_hardware_telemetry')
+        .then((snap) => {
+          if (active) setHardwareTelemetry(snap);
+        })
+        .catch(() => {});
+    };
+
+    sampleNow();
+    const intervalMs = showPerformanceMonitor || isScanning || isRunningBenchmark ? 1000 : 3000;
+    const timer = window.setInterval(sampleNow, intervalMs);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [runningInTauri, showPerformanceMonitor, isScanning, isRunningBenchmark]);
 
   const handleRunGpuTest = async (preference?: string) => {
     if (!runningInTauri) {
@@ -153,6 +225,53 @@ export default function App() {
       setGpuError(e instanceof Error ? e.message : String(e));
     } finally {
       setIsTestingGpu(false);
+    }
+  };
+
+  const handleRefreshTelemetry = async () => {
+    if (!runningInTauri) return;
+    setPerfError(null);
+    try {
+      const snap = await invoke<HardwareMetricsSnapshot>('get_hardware_telemetry');
+      setHardwareTelemetry(snap);
+    } catch (e) {
+      setPerfError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleWorkerCountChange = async (nextCount: number) => {
+    setWorkerCount(nextCount);
+    if (!runningInTauri) return;
+    setPerfError(null);
+    try {
+      const saved = await invoke<number>('set_scan_worker_count', { workerCount: nextCount });
+      setWorkerCount(saved);
+    } catch (e) {
+      setPerfError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleRunBenchmark = async () => {
+    if (!runningInTauri) {
+      setPerfError('Pipeline benchmarking requires the native Windows desktop application.');
+      return;
+    }
+    setPerfError(null);
+    setIsRunningBenchmark(true);
+    try {
+      const suite = await invoke<BenchmarkSuiteReport>('run_pipeline_benchmark', {
+        sourceFolder: selectedFolder,
+        counts: [10, 100, 300],
+      });
+      setBenchmarkReport(suite);
+      const lastBatch = suite.results[suite.results.length - 1];
+      if (lastBatch) {
+        setLastPipelineProfile(lastBatch.gpuProfile);
+      }
+    } catch (e) {
+      setPerfError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIsRunningBenchmark(false);
     }
   };
 
@@ -377,11 +496,15 @@ export default function App() {
         thresholds={thresholds}
         lightroomConfigured={lightroomConfigured}
         gpuReport={gpuReport}
+        lastProfile={lastPipelineProfile}
         onFilterChange={setActiveFilter}
         onThresholdsChange={setThresholds}
         onPhotosLoaded={handlePhotosLoaded}
+        onFolderSelected={setSelectedFolder}
+        onScanningChange={setIsScanning}
         onOpenLightroomSettings={() => setShowLightroomSettings(true)}
         onOpenGpuDiagnostics={() => setShowGpuDiagnostics(true)}
+        onOpenPerformanceMonitor={() => setShowPerformanceMonitor(true)}
       />
 
       <main className="flex-1 p-6 overflow-y-auto space-y-4">
@@ -454,6 +577,25 @@ export default function App() {
                   }`}
                 />
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowPerformanceMonitor(true)}
+              className="px-3 py-1.5 rounded bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-xs text-neutral-200 flex items-center gap-1.5 font-mono tabular-nums whitespace-nowrap shrink-0"
+              title="Open real-time CPU/GPU telemetry, 13-stage pipeline profiler, and benchmark"
+            >
+              <Gauge size={14} className="text-emerald-400" />
+              <span>
+                {hardwareTelemetry
+                  ? `CPU ${hardwareTelemetry.cpuUtilizationPercent.toFixed(0)}% · GPU ${
+                      hardwareTelemetry.gpuUtilizationAvailable &&
+                      hardwareTelemetry.gpuUtilizationPercent !== null
+                        ? `${hardwareTelemetry.gpuUtilizationPercent.toFixed(0)}%`
+                        : 'N/A'
+                    }`
+                  : 'Monitor'}
+              </span>
             </button>
 
             <button
@@ -665,6 +807,22 @@ export default function App() {
           errorMessage={gpuError}
           onClose={() => setShowGpuDiagnostics(false)}
           onRunTest={handleRunGpuTest}
+        />
+      )}
+
+      {showPerformanceMonitor && (
+        <PerformanceMonitorModal
+          telemetry={hardwareTelemetry}
+          profile={lastPipelineProfile}
+          benchmark={benchmarkReport}
+          workerCount={workerCount}
+          selectedFolder={selectedFolder}
+          isRunningBenchmark={isRunningBenchmark}
+          errorMessage={perfError}
+          onRefreshTelemetry={handleRefreshTelemetry}
+          onWorkerCountChange={handleWorkerCountChange}
+          onRunBenchmark={handleRunBenchmark}
+          onClose={() => setShowPerformanceMonitor(false)}
         />
       )}
     </div>

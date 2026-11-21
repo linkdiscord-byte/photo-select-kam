@@ -1,11 +1,15 @@
 use crate::gpu_profiles::{
-    build_profile_spec, pick_best_adapter, select_execution_plan, ExecutionBackendKind,
-    GpuAdapterInfo, GpuCompatibilityReport, RuntimeCapabilities, TestStepResult,
+    build_profile_spec, pick_best_adapter, resolve_adaptive_batch_limits, select_execution_plan,
+    ExecutionBackendKind, GpuAdapterInfo, GpuCompatibilityReport, HardwareMetricsSnapshot,
+    ModelProfileSpec, PipelineProfileReport, RuntimeCapabilities, TestStepResult,
 };
-use crate::gpu_windows::{detect_system_gpus_and_runtime, execute_gpu_inference};
+use crate::gpu_windows::{
+    detect_system_gpus_and_runtime, execute_gpu_batch, execute_gpu_inference,
+    sample_hardware_metrics, GpuBatchInput,
+};
 use crate::onnx_model::{load_and_validate_onnx_model, run_cpu_reference_tensor_eval};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 #[derive(Clone)]
@@ -16,6 +20,17 @@ pub struct GpuEngineState {
 struct GpuEngineContext {
     preference: String,
     report: GpuCompatibilityReport,
+    last_profile: Option<PipelineProfileReport>,
+    worker_count: usize, // 0 = auto (bounded safely for legacy CPUs)
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchEvalTiming {
+    pub session_init_ms: f64,
+    pub cpu_to_gpu_ms: f64,
+    pub gpu_inference_ms: f64,
+    pub gpu_to_cpu_ms: f64,
+    pub used_batch_size: u32,
 }
 
 impl Default for GpuEngineState {
@@ -25,7 +40,99 @@ impl Default for GpuEngineState {
             inner: Arc::new(Mutex::new(GpuEngineContext {
                 preference: "auto".into(),
                 report: initial,
+                last_profile: None,
+                worker_count: 0,
             })),
+        }
+    }
+}
+
+impl GpuEngineState {
+    pub fn active_runtime_config(
+        &self,
+    ) -> (ExecutionBackendKind, String, ModelProfileSpec, bool, usize) {
+        if let Ok(guard) = self.inner.lock() {
+            (
+                guard.report.active_backend,
+                guard.report.active_backend_name.clone(),
+                guard.report.active_profile.clone(),
+                guard.report.inference_verified,
+                guard.worker_count,
+            )
+        } else {
+            (
+                ExecutionBackendKind::CpuFallback,
+                ExecutionBackendKind::CpuFallback.display_name().into(),
+                build_profile_spec(crate::gpu_profiles::ModelProfileTier::Legacy, 512),
+                false,
+                0,
+            )
+        }
+    }
+
+    pub fn resolve_effective_workers(&self) -> usize {
+        let configured = self
+            .inner
+            .lock()
+            .map(|g| g.worker_count)
+            .unwrap_or(0);
+        if configured > 0 {
+            configured.clamp(1, 16)
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2)
+        }
+    }
+
+    pub fn record_pipeline_profile(&self, profile: PipelineProfileReport) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_profile = Some(profile);
+        }
+    }
+
+    pub fn build_hardware_snapshot(&self) -> HardwareMetricsSnapshot {
+        let (adapter_idx, adapter_name, backend_name, tier_name, batch_size, verified) =
+            if let Ok(guard) = self.inner.lock() {
+                (
+                    guard.report.chosen_adapter.as_ref().map(|a| a.adapter_index),
+                    guard.report.chosen_adapter.as_ref().map(|a| a.name.clone()),
+                    guard.report.active_backend_name.clone(),
+                    guard.report.active_profile.tier.display_name().to_string(),
+                    guard.report.active_profile.batch_size,
+                    guard.report.inference_verified,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    ExecutionBackendKind::CpuFallback.display_name().into(),
+                    "Legacy Profile".into(),
+                    1,
+                    false,
+                )
+            };
+
+        let sample = sample_hardware_metrics(adapter_idx, adapter_name.as_deref());
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        HardwareMetricsSnapshot {
+            timestamp_ms: ts,
+            cpu_utilization_percent: sample.cpu_utilization_percent,
+            gpu_utilization_percent: sample.gpu_utilization_percent,
+            gpu_utilization_source: sample.gpu_utilization_source,
+            gpu_utilization_available: sample.gpu_utilization_available,
+            gpu_memory_used_mb: sample.gpu_memory_used_mb,
+            gpu_memory_budget_mb: sample.gpu_memory_budget_mb,
+            gpu_memory_total_mb: sample.gpu_memory_total_mb,
+            active_backend: backend_name,
+            active_profile_tier: tier_name,
+            current_batch_size: batch_size,
+            inference_verified: verified,
+            telemetry_note: sample.telemetry_note,
         }
     }
 }
@@ -157,6 +264,10 @@ pub fn run_compatibility_test_with_inputs(
     let plan = select_execution_plan(&adapters, &runtime, preference);
     let mut active_backend = plan.backend;
     let mut active_profile = plan.profile.clone();
+    let (initial_batch, max_safe_batch) =
+        resolve_adaptive_batch_limits(chosen_adapter.as_ref(), &active_profile);
+    // Always start verification at safe initial batch size (batch=1 for Legacy GPUs)
+    active_profile.batch_size = initial_batch;
 
     if simulate_gpu_failure && active_backend.is_gpu() {
         active_backend = ExecutionBackendKind::CpuFallback;
@@ -191,6 +302,7 @@ pub fn run_compatibility_test_with_inputs(
     if active_backend.is_gpu() && available_mb > 0 && available_mb < active_profile.estimated_vram_mb + 64 {
         if let Some(lower_tier) = active_profile.tier.downgrade() {
             active_profile = build_profile_spec(lower_tier, available_mb);
+            active_profile.batch_size = 1;
         }
     }
 
@@ -206,17 +318,18 @@ pub fn run_compatibility_test_with_inputs(
         status: if model_ok { "PASS".into() } else { "FAIL".into() },
         duration_ms: (t4.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
         detail: format!(
-            "{} Profile: {} ({}x{}, batch {}, est. {} MB VRAM)",
+            "{} Profile: {} ({}x{}, start batch {} -> adaptive max {}, est. {} MB VRAM)",
             onnx_detail,
             active_profile.tier.display_name(),
             active_profile.input_width,
             active_profile.input_height,
-            active_profile.batch_size,
+            initial_batch,
+            max_safe_batch,
             active_profile.estimated_vram_mb
         ),
     });
 
-    // Step 5: Actual Inference Execution (with automatic VRAM step-down & CPU fallback on error)
+    // Step 5: Actual Inference Execution (cold init + warm persistent session + adaptive batch probe)
     let t5 = Instant::now();
     let test_w = active_profile.input_width.min(256) as usize;
     let test_h = active_profile.input_height.min(256) as usize;
@@ -225,9 +338,10 @@ pub fn run_compatibility_test_with_inputs(
 
     let mut gpu_exec_ok = false;
     let mut downgraded_due_to_oom = false;
-    let mut actual_metrics = cpu_ref;
+    let mut actual_metrics: [f32; 5] = [cpu_ref[0], cpu_ref[1], cpu_ref[2], 0.0, 0.0];
     let mut exec_latency_ms = 0.0f64;
     let mut exec_detail = String::new();
+    let mut batch_probe_note = String::new();
 
     if active_backend.is_gpu() && model_ok {
         if let Some(ref gpu) = chosen_adapter {
@@ -254,9 +368,9 @@ pub fn run_compatibility_test_with_inputs(
                     exec_detail = outcome.detail;
                 }
                 Err(first_err) => {
-                    // Graceful retry: step down profile / DirectML -> D3D12Compute -> CPU fallback
                     if let Some(lower_tier) = active_profile.tier.downgrade() {
                         active_profile = build_profile_spec(lower_tier, available_mb);
+                        active_profile.batch_size = 1;
                         downgraded_due_to_oom = true;
                     }
                     let fallback_res = execute_gpu_inference(
@@ -291,6 +405,51 @@ pub fn run_compatibility_test_with_inputs(
                     }
                 }
             }
+
+            // Safely probe adaptive batching (e.g. batch=2 on GeForce 820M, 4..16 on modern GPUs)
+            // using the already-warm persistent GPU session.
+            if gpu_exec_ok && max_safe_batch > active_profile.batch_size {
+                let probe_size = max_safe_batch as usize;
+                let probe_inputs: Vec<GpuBatchInput<'_>> = (0..probe_size)
+                    .map(|_| GpuBatchInput {
+                        pixels: &test_pixels,
+                        width: test_w,
+                        height: test_h,
+                    })
+                    .collect();
+
+                match execute_gpu_batch(
+                    gpu.adapter_index,
+                    &gpu.name,
+                    &probe_inputs,
+                    false,
+                    false,
+                    &active_profile,
+                ) {
+                    Ok(batch_out) if batch_out.per_image_metrics.len() == probe_size => {
+                        let warm_batch_total_ms = batch_out.cpu_to_gpu_ms
+                            + batch_out.gpu_inference_ms
+                            + batch_out.gpu_to_cpu_ms;
+                        let warm_per_img_ms =
+                            (warm_batch_total_ms / probe_size as f64 * 100.0).round() / 100.0;
+                        active_profile.batch_size = max_safe_batch;
+                        exec_latency_ms = warm_per_img_ms.max(0.01);
+                        batch_probe_note = format!(
+                            "Validated adaptive batch={} on warm persistent session ({:.2} ms total / {:.2} ms/photo).",
+                            max_safe_batch, warm_batch_total_ms, warm_per_img_ms
+                        );
+                        exec_detail = format!("{} | {}", exec_detail, batch_probe_note);
+                    }
+                    Ok(_) | Err(_) => {
+                        active_profile.batch_size = initial_batch;
+                        batch_probe_note = format!(
+                            "Adaptive batch={} probe declined/OOM -> locked safely at batch={}.",
+                            probe_size, initial_batch
+                        );
+                        exec_detail = format!("{} | {}", exec_detail, batch_probe_note);
+                    }
+                }
+            }
         }
     } else {
         exec_latency_ms = (t5.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
@@ -312,10 +471,10 @@ pub fn run_compatibility_test_with_inputs(
         detail: exec_detail,
     });
 
-    // Step 6: Output Validation
+    // Step 6: Output Validation (compares first 3 Laplacian/Luma metrics against CPU reference)
     let t6 = Instant::now();
     let outputs_finite = actual_metrics.iter().all(|v| v.is_finite());
-    let max_diff = actual_metrics
+    let max_diff = actual_metrics[..3]
         .iter()
         .zip(cpu_ref.iter())
         .map(|(a, b)| (a - b).abs())
@@ -323,7 +482,6 @@ pub fn run_compatibility_test_with_inputs(
     let validation_ok = outputs_finite && actual_metrics[0] > 0.0 && max_diff < 1e-2;
 
     if !validation_ok && active_backend.is_gpu() {
-        // Never trust corrupted GPU output -> fall back to CPU!
         gpu_exec_ok = false;
         active_backend = ExecutionBackendKind::CpuFallback;
     }
@@ -334,8 +492,13 @@ pub fn run_compatibility_test_with_inputs(
         status: if validation_ok { "PASS".into() } else { "FAIL".into() },
         duration_ms: (t6.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
         detail: format!(
-            "Sharpness={:.4}, Energy={:.4}, Luma={:.4} (max diff vs reference: {:.6}).",
-            actual_metrics[0], actual_metrics[1], actual_metrics[2], max_diff
+            "Sharpness={:.4}, Energy={:.4}, Luma={:.4}, DarkClip={:.3}, BrightClip={:.3} (max diff vs reference: {:.6}).",
+            actual_metrics[0],
+            actual_metrics[1],
+            actual_metrics[2],
+            actual_metrics[3],
+            actual_metrics[4],
+            max_diff
         ),
     });
 
@@ -353,32 +516,36 @@ pub fn run_compatibility_test_with_inputs(
         duration_ms: (t7.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
         detail: if let Some(lower) = downgraded_spec {
             format!(
-                "Verified OOM downgrade target ({}, batch {}) and seamless CPU fallback path.",
+                "Verified OOM batch step-down, profile downgrade target ({}, batch {}), and seamless CPU fallback path.",
                 lower.tier.display_name(),
                 lower.batch_size
             )
         } else {
-            "Verified Legacy batch=1 floor and zero-crash CPU fallback path.".into()
+            "Verified Legacy batch=1 OOM step-down floor and zero-crash CPU fallback path.".into()
         },
     });
 
-    // Determine exact honest status from the 5 required statuses
     let (status, status_summary) = if gpu_exec_ok && validation_ok {
-        if downgraded_due_to_oom || active_backend == ExecutionBackendKind::D3D12Compute && runtime.directml_dll_available && !runtime.directml_device_creatable {
+        if downgraded_due_to_oom
+            || (active_backend == ExecutionBackendKind::D3D12Compute
+                && runtime.directml_dll_available
+                && !runtime.directml_device_creatable)
+        {
             (
                 "GPU PARTIALLY SUPPORTED".to_string(),
                 format!(
-                    "{} verified via {} ({}) after fallback/profile downgrade.",
+                    "{} verified via {} ({}, batch {}) after fallback/profile downgrade.",
                     chosen_adapter.as_ref().map(|g| g.name.as_str()).unwrap_or("GPU"),
                     active_backend.display_name(),
-                    active_profile.tier.display_name()
+                    active_profile.tier.display_name(),
+                    active_profile.batch_size
                 ),
             )
         } else {
             (
                 "GPU ACCELERATION ACTIVE".to_string(),
                 format!(
-                    "{} verified via {} ({}, {}x{}, batch {}) in {:.2} ms.",
+                    "{} verified via {} ({}, {}x{}, batch {}) · warm {:.2} ms/photo.",
                     chosen_adapter.as_ref().map(|g| g.name.as_str()).unwrap_or("GPU"),
                     active_backend.display_name(),
                     active_profile.tier.display_name(),
@@ -421,13 +588,21 @@ pub fn run_compatibility_test_with_inputs(
     };
 
     let vram_note = if let Some(ref gpu) = chosen_adapter {
-        format!(
-            "VRAM: {} MB dedicated / {} MB available budget -> selected {} (est. {} MB).",
-            gpu.dedicated_vram_mb,
-            gpu.available_vram_budget_mb,
-            active_profile.tier.display_name(),
-            active_profile.estimated_vram_mb
-        )
+        if batch_probe_note.is_empty() {
+            format!(
+                "VRAM: {} MB dedicated / {} MB available budget -> selected {} (est. {} MB, batch {}).",
+                gpu.dedicated_vram_mb,
+                gpu.available_vram_budget_mb,
+                active_profile.tier.display_name(),
+                active_profile.estimated_vram_mb,
+                active_profile.batch_size
+            )
+        } else {
+            format!(
+                "VRAM: {} MB dedicated / {} MB free -> {}",
+                gpu.dedicated_vram_mb, gpu.available_vram_budget_mb, batch_probe_note
+            )
+        }
     } else {
         "System RAM CPU execution mode (no GPU VRAM allocation).".into()
     };
@@ -456,15 +631,16 @@ pub fn run_live_compatibility_test(preference: &str) -> GpuCompatibilityReport {
     run_compatibility_test_with_inputs(adapters, runtime, preference, false)
 }
 
-/// Evaluates image sharpness & brightness metrics using the currently active verified GPU backend
-/// when available, automatically falling back to CPU reference math on any GPU error or when
-/// CPU fallback is active.
-pub fn evaluate_luma_with_active_backend(
+/// Executes batched GPU inference on the persistent GPU session with automatic VRAM/OOM
+/// batch splitting and fallback to `batch = 1` or CPU fallback on any failure.
+pub fn evaluate_luma_batch_with_active_backend(
     state: &GpuEngineState,
-    luma_u8: &[u8],
-    width: usize,
-    height: usize,
-) -> Option<[f32; 3]> {
+    items: &[GpuBatchInput<'_>],
+) -> Option<(Vec<[f32; 5]>, BatchEvalTiming)> {
+    if items.is_empty() {
+        return None;
+    }
+
     let (backend, adapter, profile, verified) = {
         let guard = state.inner.lock().ok()?;
         (
@@ -480,35 +656,119 @@ pub fn evaluate_luma_with_active_backend(
     }
 
     let gpu = adapter?;
-    let mut pixels_f32 = Vec::with_capacity(width * height);
-    for &p in luma_u8.iter().take(width * height) {
-        pixels_f32.push((p as f32) / 255.0);
-    }
 
-    match execute_gpu_inference(
+    match execute_gpu_batch(
         gpu.adapter_index,
         &gpu.name,
-        &pixels_f32,
-        width,
-        height,
+        items,
         false,
         false,
         &profile,
     ) {
-        Ok(outcome) if outcome.metrics.iter().all(|v| v.is_finite()) => Some(outcome.metrics),
-        Ok(_) | Err(_) => {
-            // Graceful runtime fallback if GPU encounters transient error / OOM during batch culling
-            if let Ok(mut guard) = state.inner.lock() {
-                guard.report.active_backend = ExecutionBackendKind::CpuFallback;
-                guard.report.active_backend_name = ExecutionBackendKind::CpuFallback.display_name().into();
-                guard.report.status = "CPU FALLBACK ACTIVE".into();
-                guard.report.status_summary =
-                    "GPU runtime encountered a processing error and fell back to CPU.".into();
-                guard.report.inference_verified = false;
-            }
-            None
+        Ok(outcome)
+            if outcome.per_image_metrics.len() == items.len()
+                && outcome
+                    .per_image_metrics
+                    .iter()
+                    .all(|m| m.iter().all(|v| v.is_finite())) =>
+        {
+            return Some((
+                outcome.per_image_metrics,
+                BatchEvalTiming {
+                    session_init_ms: outcome.session_init_ms,
+                    cpu_to_gpu_ms: outcome.cpu_to_gpu_ms,
+                    gpu_inference_ms: outcome.gpu_inference_ms,
+                    gpu_to_cpu_ms: outcome.gpu_to_cpu_ms,
+                    used_batch_size: items.len() as u32,
+                },
+            ));
         }
+        _ => {}
     }
+
+    // Batch allocation/execution failed -> automatically step down to batch=1 if batch > 1
+    if items.len() > 1 {
+        if let Ok(mut guard) = state.inner.lock() {
+            guard.report.active_profile.batch_size = 1;
+            guard.report.vram_management_note =
+                "GPU batch allocation stepped down automatically to batch=1 due to VRAM constraint."
+                    .into();
+        }
+
+        let mut single_metrics = Vec::with_capacity(items.len());
+        let mut timing = BatchEvalTiming {
+            session_init_ms: 0.0,
+            cpu_to_gpu_ms: 0.0,
+            gpu_inference_ms: 0.0,
+            gpu_to_cpu_ms: 0.0,
+            used_batch_size: 1,
+        };
+
+        for item in items {
+            match execute_gpu_batch(
+                gpu.adapter_index,
+                &gpu.name,
+                std::slice::from_ref(item),
+                false,
+                false,
+                &profile,
+            ) {
+                Ok(out)
+                    if out.per_image_metrics.len() == 1
+                        && out.per_image_metrics[0].iter().all(|v| v.is_finite()) =>
+                {
+                    timing.session_init_ms += out.session_init_ms;
+                    timing.cpu_to_gpu_ms += out.cpu_to_gpu_ms;
+                    timing.gpu_inference_ms += out.gpu_inference_ms;
+                    timing.gpu_to_cpu_ms += out.gpu_to_cpu_ms;
+                    single_metrics.push(out.per_image_metrics[0]);
+                }
+                _ => {
+                    if let Ok(mut guard) = state.inner.lock() {
+                        guard.report.active_backend = ExecutionBackendKind::CpuFallback;
+                        guard.report.active_backend_name =
+                            ExecutionBackendKind::CpuFallback.display_name().into();
+                        guard.report.status = "CPU FALLBACK ACTIVE".into();
+                        guard.report.status_summary =
+                            "GPU runtime encountered a processing error and fell back to CPU."
+                                .into();
+                        guard.report.inference_verified = false;
+                    }
+                    return None;
+                }
+            }
+        }
+        return Some((single_metrics, timing));
+    }
+
+    // Single-item execution also failed -> degrade cleanly to CPU fallback
+    if let Ok(mut guard) = state.inner.lock() {
+        guard.report.active_backend = ExecutionBackendKind::CpuFallback;
+        guard.report.active_backend_name =
+            ExecutionBackendKind::CpuFallback.display_name().into();
+        guard.report.status = "CPU FALLBACK ACTIVE".into();
+        guard.report.status_summary =
+            "GPU runtime encountered a processing error and fell back to CPU.".into();
+        guard.report.inference_verified = false;
+    }
+    None
+}
+
+/// Evaluates normalized f32 luma image metrics on the active persistent GPU session.
+#[allow(dead_code)]
+pub fn evaluate_luma_f32_with_active_backend(
+    state: &GpuEngineState,
+    pixels_f32: &[f32],
+    width: usize,
+    height: usize,
+) -> Option<[f32; 5]> {
+    let items = [GpuBatchInput {
+        pixels: pixels_f32,
+        width,
+        height,
+    }];
+    let (mut list, _) = evaluate_luma_batch_with_active_backend(state, &items)?;
+    list.pop()
 }
 
 #[tauri::command]
@@ -554,6 +814,53 @@ pub async fn set_gpu_backend_preference(
     preference: String,
 ) -> Result<GpuCompatibilityReport, String> {
     run_gpu_compatibility_test(state, Some(preference)).await
+}
+
+#[tauri::command]
+pub async fn get_hardware_telemetry(
+    state: State<'_, GpuEngineState>,
+) -> Result<HardwareMetricsSnapshot, String> {
+    let gpu = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || gpu.build_hardware_snapshot())
+        .await
+        .map_err(|e| format!("Hardware telemetry worker failed: {}", e))
+}
+
+#[tauri::command]
+pub fn get_last_pipeline_profile(
+    state: State<'_, GpuEngineState>,
+) -> Result<Option<PipelineProfileReport>, String> {
+    let guard = state
+        .inner
+        .lock()
+        .map_err(|_| "GPU engine lock poisoned".to_string())?;
+    Ok(guard.last_profile.clone())
+}
+
+#[tauri::command]
+pub fn get_scan_worker_count(state: State<'_, GpuEngineState>) -> Result<usize, String> {
+    let guard = state
+        .inner
+        .lock()
+        .map_err(|_| "GPU engine lock poisoned".to_string())?;
+    Ok(guard.worker_count)
+}
+
+#[tauri::command]
+pub fn set_scan_worker_count(
+    state: State<'_, GpuEngineState>,
+    worker_count: usize,
+) -> Result<usize, String> {
+    let mut guard = state
+        .inner
+        .lock()
+        .map_err(|_| "GPU engine lock poisoned".to_string())?;
+    guard.worker_count = if worker_count == 0 {
+        0
+    } else {
+        worker_count.clamp(1, 16)
+    };
+    Ok(guard.worker_count)
 }
 
 #[cfg(test)]

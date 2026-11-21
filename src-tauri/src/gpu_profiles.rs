@@ -686,6 +686,128 @@ pub fn select_execution_plan(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareMetricsSnapshot {
+    pub timestamp_ms: u64,
+    pub cpu_utilization_percent: f64,
+    pub gpu_utilization_percent: Option<f64>,
+    pub gpu_utilization_source: String,
+    pub gpu_utilization_available: bool,
+    pub gpu_memory_used_mb: Option<u64>,
+    pub gpu_memory_budget_mb: Option<u64>,
+    pub gpu_memory_total_mb: Option<u64>,
+    pub active_backend: String,
+    pub active_profile_tier: String,
+    pub current_batch_size: u32,
+    pub inference_verified: bool,
+    pub telemetry_note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineStageTimings {
+    pub cr2_decode_ms: f64,
+    pub jpeg_decode_ms: f64,
+    pub preprocess_resize_ms: f64,
+    pub tensor_create_ms: f64,
+    pub cpu_to_gpu_transfer_ms: f64,
+    pub gpu_inference_ms: f64,
+    pub gpu_to_cpu_transfer_ms: f64,
+    pub blur_detection_ms: f64,
+    pub quality_scoring_ms: f64,
+    pub thumbnail_encode_ms: f64,
+    pub similarity_detection_ms: f64,
+    pub result_aggregation_ms: f64,
+    pub ui_update_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineProfileReport {
+    pub total_photos: usize,
+    pub cr2_count: usize,
+    pub standard_count: usize,
+    pub failed_count: usize,
+    pub total_wall_ms: f64,
+    pub avg_ms_per_photo: f64,
+    pub photos_per_sec: f64,
+    pub cpu_processing_ms: f64,
+    pub gpu_inference_total_ms: f64,
+    pub image_decoding_total_ms: f64,
+    pub active_backend: String,
+    pub active_profile: String,
+    pub batch_size: u32,
+    pub worker_threads: usize,
+    pub gpu_batches_executed: usize,
+    pub gpu_photos_processed: usize,
+    pub cpu_fallback_photos_processed: usize,
+    pub bottleneck_stage: String,
+    pub bottleneck_share_percent: f64,
+    pub stages: PipelineStageTimings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkBatchResult {
+    pub photo_count: usize,
+    pub cr2_count: usize,
+    pub jpeg_count: usize,
+    pub cpu_wall_ms: f64,
+    pub cpu_photos_per_sec: f64,
+    pub gpu_wall_ms: f64,
+    pub gpu_photos_per_sec: f64,
+    pub speedup_factor: f64,
+    pub gpu_backend_used: String,
+    pub gpu_batch_size: u32,
+    pub cpu_profile: PipelineProfileReport,
+    pub gpu_profile: PipelineProfileReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkSuiteReport {
+    pub source_label: String,
+    pub hardware_summary: String,
+    pub results: Vec<BenchmarkBatchResult>,
+    pub notes: String,
+}
+
+/// Computes `(initial_batch_size, max_safe_batch_size)` based on profile tier and available VRAM.
+/// Legacy GPUs (e.g. GeForce 820M) start safely at 1 and probe up to 2 when VRAM permits.
+pub fn resolve_adaptive_batch_limits(
+    adapter: Option<&GpuAdapterInfo>,
+    profile: &ModelProfileSpec,
+) -> (u32, u32) {
+    let available_mb = adapter
+        .map(|g| g.available_vram_budget_mb.max(g.dedicated_vram_mb))
+        .unwrap_or(0);
+
+    match profile.tier {
+        ModelProfileTier::Legacy => {
+            if available_mb >= 1024 {
+                (1, 2)
+            } else {
+                (1, 1)
+            }
+        }
+        ModelProfileTier::Standard => {
+            if available_mb >= 4096 {
+                (4, 6)
+            } else {
+                (2, 4)
+            }
+        }
+        ModelProfileTier::HighPerformance => {
+            if available_mb >= 14000 {
+                (12, 16)
+            } else {
+                (8, 12)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

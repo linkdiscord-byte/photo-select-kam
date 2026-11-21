@@ -54,4 +54,9 @@ export interface ScanProgress {
   currentFile: string;
   failedCount: number;
   cancelled: boolean;
+  photosPerSec?: number;
+  activeBackend?: string;
+  batchSize?: number;
+  cr2DecodeMs?: number;
+  gpuInferenceMs?: number;
 }

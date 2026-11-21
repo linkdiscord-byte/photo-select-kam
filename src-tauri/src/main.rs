@@ -22,6 +22,7 @@ fn main() {
             commands::get_photo_preview,
             commands::clear_thumbnail_cache,
             commands::export_cull_csv,
+            commands::run_pipeline_benchmark,
             lightroom::get_lightroom_config,
             lightroom::save_lightroom_config,
             lightroom::test_lightroom_connection,
@@ -29,7 +30,11 @@ fn main() {
             lightroom::open_folder_in_explorer,
             gpu_engine::get_gpu_status,
             gpu_engine::run_gpu_compatibility_test,
-            gpu_engine::set_gpu_backend_preference
+            gpu_engine::set_gpu_backend_preference,
+            gpu_engine::get_hardware_telemetry,
+            gpu_engine::get_last_pipeline_profile,
+            gpu_engine::get_scan_worker_count,
+            gpu_engine::set_scan_worker_count
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

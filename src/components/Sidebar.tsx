@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Settings2,
   Cpu,
+  Gauge,
 } from 'lucide-react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -19,7 +20,10 @@ import type {
   QualityThresholds,
   ScanProgress,
 } from '../types/photo';
-import type { GpuCompatibilityReport } from '../types/gpu';
+import type {
+  GpuCompatibilityReport,
+  PipelineProfileReport,
+} from '../types/gpu';
 
 interface SidebarProps {
   photos: PhotoItem[];
@@ -27,11 +31,15 @@ interface SidebarProps {
   thresholds: QualityThresholds;
   lightroomConfigured: boolean;
   gpuReport: GpuCompatibilityReport | null;
+  lastProfile: PipelineProfileReport | null;
   onFilterChange: (filter: FilterMode) => void;
   onThresholdsChange: (thresholds: QualityThresholds) => void;
   onPhotosLoaded: (photos: PhotoItem[]) => void;
+  onFolderSelected: (folder: string | null) => void;
+  onScanningChange: (scanning: boolean) => void;
   onOpenLightroomSettings: () => void;
   onOpenGpuDiagnostics: () => void;
+  onOpenPerformanceMonitor: () => void;
 }
 
 export default function Sidebar({
@@ -40,11 +48,15 @@ export default function Sidebar({
   thresholds,
   lightroomConfigured,
   gpuReport,
+  lastProfile,
   onFilterChange,
   onThresholdsChange,
   onPhotosLoaded,
+  onFolderSelected,
+  onScanningChange,
   onOpenLightroomSettings,
   onOpenGpuDiagnostics,
+  onOpenPerformanceMonitor,
 }: SidebarProps) {
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -82,6 +94,7 @@ export default function Sidebar({
     setStatusMessage(null);
     setProgress(null);
     setIsLoading(true);
+    onScanningChange(true);
 
     try {
       const scanned = await invoke<PhotoItem[]>('scan_and_analyze_folder', {
@@ -104,6 +117,7 @@ export default function Sidebar({
       setErrorMessage(e instanceof Error ? e.message : String(e));
     } finally {
       setIsLoading(false);
+      onScanningChange(false);
     }
   };
 
@@ -125,6 +139,7 @@ export default function Sidebar({
 
       if (typeof selected === 'string') {
         setSelectedFolder(selected);
+        onFolderSelected(selected);
         await runScan(selected, thresholds);
       }
     } catch (e) {
@@ -279,6 +294,11 @@ export default function Sidebar({
             {progress.currentFile && (
               <p className="text-[10px] text-neutral-500 truncate">{progress.currentFile}</p>
             )}
+            {(progress.photosPerSec ?? 0) > 0 && (
+              <p className="text-[10px] text-neutral-400 font-mono tabular-nums">
+                {progress.photosPerSec?.toFixed(1)} photos/s · batch {progress.batchSize ?? 1}
+              </p>
+            )}
           </div>
         )}
 
@@ -420,6 +440,20 @@ export default function Sidebar({
                   : gpuReport?.status === 'GPU NOT SUPPORTED'
                     ? 'Unsupported'
                     : 'CPU Fallback'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenPerformanceMonitor}
+          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs text-neutral-200 bg-neutral-800/70 hover:bg-neutral-800 border border-neutral-800"
+        >
+          <span className="flex items-center gap-1.5">
+            <Gauge size={13} />
+            Pipeline Monitor
+          </span>
+          <span className="text-[10px] font-mono tabular-nums text-neutral-400">
+            {lastProfile ? `${lastProfile.photosPerSec.toFixed(1)}/s` : 'Profile'}
           </span>
         </button>
 

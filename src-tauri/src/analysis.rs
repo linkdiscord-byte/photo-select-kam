@@ -1,5 +1,7 @@
+use crate::gpu_engine::{evaluate_luma_f32_with_active_backend, GpuEngineState};
 use image::{imageops::FilterType, DynamicImage};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,99 +34,154 @@ pub struct ImageAnalysisResult {
     pub dhash: String,
 }
 
-use crate::gpu_engine::{evaluate_luma_with_active_backend, GpuEngineState};
-
-/// Analyzes a decoded photograph (JPEG, PNG, WebP, or decoded CR2 preview) for sharpness (blur detection),
-/// brightness/exposure, perceptual dHash, and overall quality score for best-photo selection.
-/// When verified GPU acceleration is active, offloads Laplacian/luminance evaluation to the active GPU backend
-/// with automatic per-image fallback to CPU.
-pub fn analyze_decoded_image_with_gpu(
-    img: &DynamicImage,
-    thresholds: &QualityThresholds,
-    gpu_state: Option<&GpuEngineState>,
-) -> ImageAnalysisResult {
-    if let Some(gpu) = gpu_state {
-        let analysis_img = if img.width() > 512 || img.height() > 512 {
-            img.resize(512, 512, FilterType::Triangle)
-        } else {
-            img.clone()
-        };
-        let gray = analysis_img.to_luma8();
-        let w = gray.width() as usize;
-        let h = gray.height() as usize;
-        let pixels = gray.as_raw();
-
-        if let Some(gpu_metrics) = evaluate_luma_with_active_backend(gpu, pixels, w, h) {
-            // gpu_metrics = [mean_abs_lap, mean_sq_lap, mean_luma_0_to_1]
-            // Laplacian variance on 0..255 pixel scale = (mean_sq_lap * 255^2)
-            let laplacian_var = (gpu_metrics[1] as f64) * 255.0 * 255.0;
-            let sharpness_score = ((laplacian_var.sqrt() / 22.0) * 100.0).clamp(0.0, 100.0);
-            let (mean_brightness, clipped_dark_ratio, clipped_bright_ratio) =
-                compute_exposure_metrics(pixels);
-
-            let exposure_status = if mean_brightness < thresholds.dark_brightness_threshold
-                || clipped_dark_ratio > 0.65
-            {
-                "Too Dark".to_string()
-            } else if mean_brightness > thresholds.bright_brightness_threshold
-                || clipped_bright_ratio > 0.55
-            {
-                "Too Bright".to_string()
-            } else {
-                "Normal".to_string()
-            };
-
-            let is_blurry = sharpness_score < thresholds.blur_sharpness_threshold;
-            let dist_from_mid = (mean_brightness - 50.0).abs();
-            let base_exposure_score = (100.0 - dist_from_mid * 1.4).clamp(0.0, 100.0);
-            let clip_penalty =
-                (clipped_dark_ratio.max(clipped_bright_ratio) * 40.0).clamp(0.0, 40.0);
-            let exposure_score = (base_exposure_score - clip_penalty).clamp(0.0, 100.0);
-            let quality_score = (sharpness_score * 0.70 + exposure_score * 0.30).clamp(0.0, 100.0);
-            let selection_status =
-                classify_selection(quality_score, is_blurry, &exposure_status, thresholds);
-            let dhash = compute_dhash(&analysis_img);
-
-            return ImageAnalysisResult {
-                sharpness_score: round_1(sharpness_score),
-                brightness_score: round_1(mean_brightness),
-                quality_score: round_1(quality_score),
-                is_blurry,
-                exposure_status,
-                selection_status,
-                dhash,
-            };
-        }
-    }
-
-    analyze_decoded_image(img, thresholds)
+#[derive(Debug, Clone)]
+pub struct PreparedAnalysisFrame {
+    pub pixels_f32: Vec<f32>,
+    pub width: usize,
+    pub height: usize,
+    pub dhash: String,
+    pub thumbnail_source: DynamicImage,
+    pub preprocess_resize_ms: f64,
+    pub tensor_create_ms: f64,
 }
 
-/// Analyzes a decoded photograph (JPEG, PNG, WebP, or decoded CR2 preview) for sharpness (blur detection),
-/// brightness/exposure, perceptual dHash, and overall quality score for best-photo selection.
-pub fn analyze_decoded_image(
+/// Downsamples a decoded image ONCE so thumbnail generation and GPU/CPU tensor evaluation
+/// share work instead of resizing 24MP+ frames twice. Reuses `pooled_buf` when supplied.
+pub fn prepare_analysis_frame(
     img: &DynamicImage,
-    thresholds: &QualityThresholds,
-) -> ImageAnalysisResult {
-    // Downsample to a consistent max 512px frame so scoring is fast, low-RAM, and fair across resolutions
-    let analysis_img = if img.width() > 512 || img.height() > 512 {
-        img.resize(512, 512, FilterType::Triangle)
+    target_analysis_dim: u32,
+    thumbnail_max_dim: u32,
+    pooled_buf: Option<Vec<f32>>,
+) -> PreparedAnalysisFrame {
+    let t_resize = Instant::now();
+    let stage_dim = target_analysis_dim.max(thumbnail_max_dim).max(64);
+    let stage_img = if img.width() > stage_dim || img.height() > stage_dim {
+        img.resize(stage_dim, stage_dim, FilterType::Triangle)
     } else {
         img.clone()
     };
 
-    let gray = analysis_img.to_luma8();
-    let w = gray.width() as usize;
-    let h = gray.height() as usize;
-    let pixels = gray.as_raw();
+    let thumbnail_source = if stage_img.width() > thumbnail_max_dim || stage_img.height() > thumbnail_max_dim {
+        stage_img.resize(thumbnail_max_dim, thumbnail_max_dim, FilterType::Triangle)
+    } else {
+        stage_img.clone()
+    };
 
-    let laplacian_var = compute_laplacian_variance(pixels, w, h);
-    // Map Laplacian variance onto a transparent 0..100 scale:
-    // ~0..40 very blurry, ~80..250 moderate, ~400+ crisp/sharp.
+    let analysis_img = if stage_img.width() > target_analysis_dim || stage_img.height() > target_analysis_dim {
+        stage_img.resize(target_analysis_dim, target_analysis_dim, FilterType::Triangle)
+    } else {
+        stage_img
+    };
+
+    let dhash = compute_dhash(&thumbnail_source);
+    let preprocess_resize_ms = t_resize.elapsed().as_secs_f64() * 1000.0;
+
+    let t_tensor = Instant::now();
+    let gray = analysis_img.to_luma8();
+    let width = gray.width() as usize;
+    let height = gray.height() as usize;
+    let raw = gray.as_raw();
+    let total = width * height;
+
+    let mut pixels_f32 = pooled_buf.unwrap_or_else(|| Vec::with_capacity(total));
+    pixels_f32.clear();
+    if pixels_f32.capacity() < total {
+        pixels_f32.reserve(total - pixels_f32.capacity());
+    }
+    const INV_255: f32 = 1.0 / 255.0;
+    for &p in raw.iter().take(total) {
+        pixels_f32.push((p as f32) * INV_255);
+    }
+    let tensor_create_ms = t_tensor.elapsed().as_secs_f64() * 1000.0;
+
+    PreparedAnalysisFrame {
+        pixels_f32,
+        width,
+        height,
+        dhash,
+        thumbnail_source,
+        preprocess_resize_ms,
+        tensor_create_ms,
+    }
+}
+
+/// CPU reference implementation returning the exact same 5-element tensor metric layout as GPU:
+/// `[mean_abs_lap, mean_sq_lap, mean_luma_0_to_1, dark_clipped_ratio, bright_clipped_ratio]`.
+pub fn analyze_luma_cpu_metrics(pixels: &[f32], width: usize, height: usize) -> [f32; 5] {
+    let total = width * height;
+    if total == 0 || pixels.len() < total {
+        return [0.0, 0.0, 0.0, 1.0, 0.0];
+    }
+
+    let mut sum_luma = 0.0f64;
+    let mut dark_clipped = 0u64;
+    let mut bright_clipped = 0u64;
+
+    for &px in &pixels[..total] {
+        sum_luma += px as f64;
+        if px <= 0.0588236 {
+            dark_clipped += 1;
+        } else if px >= 0.960784 {
+            bright_clipped += 1;
+        }
+    }
+
+    let total_f = total as f64;
+    let mean_luma = (sum_luma / total_f) as f32;
+    let dark_ratio = (dark_clipped as f64 / total_f) as f32;
+    let bright_ratio = (bright_clipped as f64 / total_f) as f32;
+
+    if width < 3 || height < 3 {
+        return [0.0, 0.0, mean_luma, dark_ratio, bright_ratio];
+    }
+
+    let mut sum_abs = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+
+    for y in 1..(height - 1) {
+        let row_prev = (y - 1) * width;
+        let row_curr = y * width;
+        let row_next = (y + 1) * width;
+        for x in 1..(width - 1) {
+            let lap = (pixels[row_prev + x] as f64)
+                + (pixels[row_next + x] as f64)
+                + (pixels[row_curr + x - 1] as f64)
+                + (pixels[row_curr + x + 1] as f64)
+                - 4.0 * (pixels[row_curr + x] as f64);
+            sum_abs += lap.abs();
+            sum_sq += lap * lap;
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        return [0.0, 0.0, mean_luma, dark_ratio, bright_ratio];
+    }
+
+    [
+        (sum_abs / count as f64) as f32,
+        (sum_sq / count as f64) as f32,
+        mean_luma,
+        dark_ratio,
+        bright_ratio,
+    ]
+}
+
+/// Converts the 5-metric vector produced by either GPU compute batch or CPU fallback
+/// into user-facing quality scores & culling recommendations with zero redundant pixel loops.
+pub fn score_from_metrics(
+    metrics: [f32; 5],
+    dhash: String,
+    thresholds: &QualityThresholds,
+) -> ImageAnalysisResult {
+    // metrics[1] = mean_sq_lap on 0..1 pixel scale -> multiply by 255^2 to match 0..255 variance scale
+    let laplacian_var = ((metrics[1] as f64).max(0.0)) * 255.0 * 255.0;
     let sharpness_score = ((laplacian_var.sqrt() / 22.0) * 100.0).clamp(0.0, 100.0);
 
-    let (mean_brightness, clipped_dark_ratio, clipped_bright_ratio) =
-        compute_exposure_metrics(pixels);
+    let mean_brightness = ((metrics[2] as f64) * 100.0).clamp(0.0, 100.0);
+    let clipped_dark_ratio = (metrics[3] as f64).clamp(0.0, 1.0);
+    let clipped_bright_ratio = (metrics[4] as f64).clamp(0.0, 1.0);
 
     let exposure_status = if mean_brightness < thresholds.dark_brightness_threshold
         || clipped_dark_ratio > 0.65
@@ -140,23 +197,14 @@ pub fn analyze_decoded_image(
 
     let is_blurry = sharpness_score < thresholds.blur_sharpness_threshold;
 
-    // Exposure score peaks near balanced midtone brightness (~50), penalizes extreme clipping
     let dist_from_mid = (mean_brightness - 50.0).abs();
     let base_exposure_score = (100.0 - dist_from_mid * 1.4).clamp(0.0, 100.0);
     let clip_penalty = (clipped_dark_ratio.max(clipped_bright_ratio) * 40.0).clamp(0.0, 40.0);
     let exposure_score = (base_exposure_score - clip_penalty).clamp(0.0, 100.0);
 
-    // Weighted overall technical quality score (sharpness 70%, exposure 30%)
     let quality_score = (sharpness_score * 0.70 + exposure_score * 0.30).clamp(0.0, 100.0);
-
-    let selection_status = classify_selection(
-        quality_score,
-        is_blurry,
-        &exposure_status,
-        thresholds,
-    );
-
-    let dhash = compute_dhash(&analysis_img);
+    let selection_status =
+        classify_selection(quality_score, is_blurry, &exposure_status, thresholds);
 
     ImageAnalysisResult {
         sharpness_score: round_1(sharpness_score),
@@ -167,6 +215,33 @@ pub fn analyze_decoded_image(
         selection_status,
         dhash,
     }
+}
+
+/// Convenience single-image entry point (uses active GPU backend if available, else CPU).
+#[allow(dead_code)]
+pub fn analyze_decoded_image_with_gpu(
+    img: &DynamicImage,
+    thresholds: &QualityThresholds,
+    gpu_state: Option<&GpuEngineState>,
+) -> ImageAnalysisResult {
+    let frame = prepare_analysis_frame(img, 512, 400, None);
+    let metrics = if let Some(gpu) = gpu_state {
+        evaluate_luma_f32_with_active_backend(gpu, &frame.pixels_f32, frame.width, frame.height)
+            .unwrap_or_else(|| {
+                analyze_luma_cpu_metrics(&frame.pixels_f32, frame.width, frame.height)
+            })
+    } else {
+        analyze_luma_cpu_metrics(&frame.pixels_f32, frame.width, frame.height)
+    };
+    score_from_metrics(metrics, frame.dhash, thresholds)
+}
+
+#[allow(dead_code)]
+pub fn analyze_decoded_image(
+    img: &DynamicImage,
+    thresholds: &QualityThresholds,
+) -> ImageAnalysisResult {
+    analyze_decoded_image_with_gpu(img, thresholds, None)
 }
 
 pub fn classify_selection(
@@ -187,67 +262,6 @@ pub fn classify_selection(
     } else {
         "Review".to_string()
     }
-}
-
-fn compute_laplacian_variance(pixels: &[u8], width: usize, height: usize) -> f64 {
-    if width < 3 || height < 3 || pixels.len() < width * height {
-        return 0.0;
-    }
-
-    let mut sum = 0.0f64;
-    let mut sum_sq = 0.0f64;
-    let mut count = 0usize;
-
-    for y in 1..(height - 1) {
-        let row_prev = (y - 1) * width;
-        let row_curr = y * width;
-        let row_next = (y + 1) * width;
-        for x in 1..(width - 1) {
-            let top = pixels[row_prev + x] as f64;
-            let bottom = pixels[row_next + x] as f64;
-            let left = pixels[row_curr + x - 1] as f64;
-            let right = pixels[row_curr + x + 1] as f64;
-            let center = pixels[row_curr + x] as f64;
-
-            let lap = top + bottom + left + right - 4.0 * center;
-            sum += lap;
-            sum_sq += lap * lap;
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        return 0.0;
-    }
-
-    let mean = sum / (count as f64);
-    (sum_sq / (count as f64) - mean * mean).max(0.0)
-}
-
-fn compute_exposure_metrics(pixels: &[u8]) -> (f64, f64, f64) {
-    if pixels.is_empty() {
-        return (0.0, 1.0, 0.0);
-    }
-
-    let mut sum = 0u64;
-    let mut dark_clipped = 0u64;
-    let mut bright_clipped = 0u64;
-
-    for &p in pixels {
-        sum += p as u64;
-        if p <= 15 {
-            dark_clipped += 1;
-        } else if p >= 245 {
-            bright_clipped += 1;
-        }
-    }
-
-    let total = pixels.len() as f64;
-    let mean_pct = ((sum as f64 / total) / 255.0) * 100.0;
-    let dark_ratio = dark_clipped as f64 / total;
-    let bright_ratio = bright_clipped as f64 / total;
-
-    (mean_pct, dark_ratio, bright_ratio)
 }
 
 fn compute_dhash(img: &DynamicImage) -> String {
