@@ -11,7 +11,7 @@ use crate::gpu_windows::GpuBatchInput;
 use crate::raw_cr2::{
     decode_cr2, decode_photo, is_cr2_extension, is_supported_photo_extension, DecodeStrategy,
 };
-use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
+use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Rgb};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
