@@ -15,12 +15,14 @@ import {
   X,
   AlertTriangle,
   CheckCircle2,
+  Cpu,
 } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import Gallery from './components/Gallery';
 import PhotoPreviewModal from './components/PhotoPreviewModal';
 import LightroomSettingsModal from './components/LightroomSettingsModal';
 import LightroomConfirmModal from './components/LightroomConfirmModal';
+import GpuDiagnosticsModal from './components/GpuDiagnosticsModal';
 import {
   DEFAULT_THRESHOLDS,
   type FilterMode,
@@ -37,6 +39,7 @@ import {
   type LightroomTransferProgress,
   type LightroomTransferReport,
 } from './types/lightroom';
+import type { GpuCompatibilityReport } from './types/gpu';
 
 export default function App() {
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
@@ -59,6 +62,11 @@ export default function App() {
     useState<LightroomTransferProgress | null>(null);
   const [transferReport, setTransferReport] = useState<LightroomTransferReport | null>(null);
   const [transferError, setTransferError] = useState<string | null>(null);
+
+  const [gpuReport, setGpuReport] = useState<GpuCompatibilityReport | null>(null);
+  const [showGpuDiagnostics, setShowGpuDiagnostics] = useState(false);
+  const [isTestingGpu, setIsTestingGpu] = useState(false);
+  const [gpuError, setGpuError] = useState<string | null>(null);
 
   const runningInTauri =
     isTauri() ||
@@ -88,6 +96,30 @@ export default function App() {
         console.warn('Failed to load Lightroom config:', err);
       });
 
+    invoke<GpuCompatibilityReport>('get_gpu_status')
+      .then((initialReport) => {
+        if (cancelled) return;
+        setGpuReport(initialReport);
+        setIsTestingGpu(true);
+        return invoke<GpuCompatibilityReport>('run_gpu_compatibility_test', {
+          preference: initialReport.preference || 'auto',
+        });
+      })
+      .then((verifiedReport) => {
+        if (!cancelled && verifiedReport) {
+          setGpuReport(verifiedReport);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('GPU compatibility check failed:', err);
+          setGpuError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsTestingGpu(false);
+      });
+
     let unlisten: (() => void) | undefined;
     listen<LightroomTransferProgress>('lightroom-transfer-progress', (event) => {
       setTransferProgress(event.payload);
@@ -104,6 +136,25 @@ export default function App() {
       if (unlisten) unlisten();
     };
   }, [runningInTauri]);
+
+  const handleRunGpuTest = async (preference?: string) => {
+    if (!runningInTauri) {
+      setGpuError('Hardware GPU testing is only available in the native Windows application.');
+      return;
+    }
+    setGpuError(null);
+    setIsTestingGpu(true);
+    try {
+      const report = preference
+        ? await invoke<GpuCompatibilityReport>('set_gpu_backend_preference', { preference })
+        : await invoke<GpuCompatibilityReport>('run_gpu_compatibility_test', { preference: null });
+      setGpuReport(report);
+    } catch (e) {
+      setGpuError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIsTestingGpu(false);
+    }
+  };
 
   const handlePhotosLoaded = (loaded: PhotoItem[]) => {
     setPhotos(loaded);
@@ -325,10 +376,12 @@ export default function App() {
         activeFilter={activeFilter}
         thresholds={thresholds}
         lightroomConfigured={lightroomConfigured}
+        gpuReport={gpuReport}
         onFilterChange={setActiveFilter}
         onThresholdsChange={setThresholds}
         onPhotosLoaded={handlePhotosLoaded}
         onOpenLightroomSettings={() => setShowLightroomSettings(true)}
+        onOpenGpuDiagnostics={() => setShowGpuDiagnostics(true)}
       />
 
       <main className="flex-1 p-6 overflow-y-auto space-y-4">
@@ -370,7 +423,39 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowGpuDiagnostics(true)}
+              className="px-3 py-1.5 rounded bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-xs text-neutral-200 flex items-center gap-1.5"
+              title={gpuReport?.statusSummary ?? 'Inspect GPU engine and run hardware test'}
+            >
+              {isTestingGpu ? (
+                <Loader2 size={14} className="animate-spin text-blue-400" />
+              ) : (
+                <Cpu size={14} className="text-blue-400" />
+              )}
+              <span>
+                {gpuReport
+                  ? `${gpuReport.status}${gpuReport.inferenceVerified ? ` · ${gpuReport.activeProfile.tier}` : ''}`
+                  : 'GPU Diagnostics'}
+              </span>
+              {gpuReport && (
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    gpuReport.status === 'GPU ACCELERATION ACTIVE'
+                      ? 'bg-emerald-400'
+                      : gpuReport.status === 'GPU PARTIALLY SUPPORTED' ||
+                          gpuReport.status === 'GPU DETECTED'
+                        ? 'bg-amber-400'
+                        : gpuReport.status === 'GPU NOT SUPPORTED'
+                          ? 'bg-red-400'
+                          : 'bg-blue-400'
+                  }`}
+                />
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => setShowLightroomSettings(true)}
@@ -570,6 +655,16 @@ export default function App() {
             setShowLightroomSettings(true);
           }}
           onConfirm={handleConfirmSendToLightroom}
+        />
+      )}
+
+      {showGpuDiagnostics && (
+        <GpuDiagnosticsModal
+          report={gpuReport}
+          isTesting={isTestingGpu}
+          errorMessage={gpuError}
+          onClose={() => setShowGpuDiagnostics(false)}
+          onRunTest={handleRunGpuTest}
         />
       )}
     </div>

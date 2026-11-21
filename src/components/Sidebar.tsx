@@ -8,6 +8,7 @@ import {
   SlidersHorizontal,
   RefreshCw,
   Settings2,
+  Cpu,
 } from 'lucide-react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -18,16 +19,19 @@ import type {
   QualityThresholds,
   ScanProgress,
 } from '../types/photo';
+import type { GpuCompatibilityReport } from '../types/gpu';
 
 interface SidebarProps {
   photos: PhotoItem[];
   activeFilter: FilterMode;
   thresholds: QualityThresholds;
   lightroomConfigured: boolean;
+  gpuReport: GpuCompatibilityReport | null;
   onFilterChange: (filter: FilterMode) => void;
   onThresholdsChange: (thresholds: QualityThresholds) => void;
   onPhotosLoaded: (photos: PhotoItem[]) => void;
   onOpenLightroomSettings: () => void;
+  onOpenGpuDiagnostics: () => void;
 }
 
 export default function Sidebar({
@@ -35,10 +39,12 @@ export default function Sidebar({
   activeFilter,
   thresholds,
   lightroomConfigured,
+  gpuReport,
   onFilterChange,
   onThresholdsChange,
   onPhotosLoaded,
   onOpenLightroomSettings,
+  onOpenGpuDiagnostics,
 }: SidebarProps) {
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -383,6 +389,39 @@ export default function Sidebar({
             )}
           </div>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenGpuDiagnostics}
+          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs text-neutral-200 bg-neutral-800/70 hover:bg-neutral-800 border border-neutral-800"
+        >
+          <span className="flex items-center gap-1.5">
+            <Cpu size={13} />
+            GPU Engine
+          </span>
+          <span
+            className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
+              gpuReport?.status === 'GPU ACCELERATION ACTIVE'
+                ? 'bg-emerald-600/20 text-emerald-300'
+                : gpuReport?.status === 'GPU PARTIALLY SUPPORTED' ||
+                    gpuReport?.status === 'GPU DETECTED'
+                  ? 'bg-amber-600/20 text-amber-300'
+                  : gpuReport?.status === 'GPU NOT SUPPORTED'
+                    ? 'bg-red-600/20 text-red-300'
+                    : 'bg-blue-600/20 text-blue-300'
+            }`}
+          >
+            {gpuReport?.status === 'GPU ACCELERATION ACTIVE'
+              ? 'GPU Active'
+              : gpuReport?.status === 'GPU PARTIALLY SUPPORTED'
+                ? 'Partial'
+                : gpuReport?.status === 'GPU DETECTED'
+                  ? 'Detected'
+                  : gpuReport?.status === 'GPU NOT SUPPORTED'
+                    ? 'Unsupported'
+                    : 'CPU Fallback'}
+          </span>
+        </button>
 
         <button
           type="button"

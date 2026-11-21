@@ -1,4 +1,7 @@
-use crate::analysis::{analyze_decoded_image, hamming_distance_hex, QualityThresholds};
+use crate::analysis::{
+    analyze_decoded_image_with_gpu, hamming_distance_hex, QualityThresholds,
+};
+use crate::gpu_engine::GpuEngineState;
 use crate::raw_cr2::{
     decode_cr2, decode_photo, is_cr2_extension, is_supported_photo_extension, DecodeStrategy,
 };
@@ -183,6 +186,7 @@ fn process_single_file(
     file: &DiscoveredFile,
     thumb_cache_dir: &Path,
     thresholds: &QualityThresholds,
+    gpu_state: Option<&GpuEngineState>,
 ) -> PhotoItem {
     let path_str = file.path.to_string_lossy().into_owned();
     let cache_name = fnv1a_cache_key(&file.path, file.file_size, file.modified_secs, ".jpg");
@@ -196,7 +200,7 @@ fn process_single_file(
 
     match decoded_result {
         Ok(decoded) => {
-            let analysis = analyze_decoded_image(&decoded.image, thresholds);
+            let analysis = analyze_decoded_image_with_gpu(&decoded.image, thresholds, gpu_state);
             let final_thumb_path = if has_cached_thumb {
                 Some(thumb_path.to_string_lossy().into_owned())
             } else {
@@ -293,11 +297,12 @@ fn assign_duplicate_groups(photos: &mut [PhotoItem]) {
     }
 }
 
-pub fn scan_folder_core<F>(
+pub fn scan_folder_core_with_gpu<F>(
     folder_path: &Path,
     thumb_cache_dir: &Path,
     thresholds: &QualityThresholds,
     cancelled: &Arc<AtomicBool>,
+    gpu_state: Option<&GpuEngineState>,
     mut on_progress: F,
 ) -> Result<Vec<PhotoItem>, String>
 where
@@ -353,7 +358,7 @@ where
                     if cancelled.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let item = process_single_file(file, thumb_cache_dir, thresholds);
+                    let item = process_single_file(file, thumb_cache_dir, thresholds, gpu_state);
                     if item.error.is_some() {
                         failed_count.fetch_add(1, Ordering::SeqCst);
                     }
@@ -383,10 +388,31 @@ where
     Ok(results)
 }
 
+pub fn scan_folder_core<F>(
+    folder_path: &Path,
+    thumb_cache_dir: &Path,
+    thresholds: &QualityThresholds,
+    cancelled: &Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<Vec<PhotoItem>, String>
+where
+    F: FnMut(ScanProgressPayload) + Send,
+{
+    scan_folder_core_with_gpu(
+        folder_path,
+        thumb_cache_dir,
+        thresholds,
+        cancelled,
+        None,
+        on_progress,
+    )
+}
+
 #[tauri::command]
 pub async fn scan_and_analyze_folder(
     app: AppHandle,
     state: State<'_, ScanState>,
+    gpu_state: State<'_, GpuEngineState>,
     folder_path: String,
     thresholds: Option<QualityThresholds>,
 ) -> Result<Vec<PhotoItem>, String> {
@@ -397,11 +423,12 @@ pub async fn scan_and_analyze_folder(
         .join("thumbnails");
 
     let cancelled = state.cancelled.clone();
+    let gpu = gpu_state.inner().clone();
     let cfg = thresholds.unwrap_or_default();
     let folder = PathBuf::from(folder_path);
 
     tauri::async_runtime::spawn_blocking(move || {
-        scan_folder_core(&folder, &cache_dir, &cfg, &cancelled, |progress| {
+        scan_folder_core_with_gpu(&folder, &cache_dir, &cfg, &cancelled, Some(&gpu), |progress| {
             let _ = app.emit("scan-progress", progress);
         })
     })
@@ -413,9 +440,10 @@ pub async fn scan_and_analyze_folder(
 pub async fn get_photos(
     app: AppHandle,
     state: State<'_, ScanState>,
+    gpu_state: State<'_, GpuEngineState>,
     folder_path: String,
 ) -> Result<Vec<PhotoItem>, String> {
-    scan_and_analyze_folder(app, state, folder_path, None).await
+    scan_and_analyze_folder(app, state, gpu_state, folder_path, None).await
 }
 
 #[tauri::command]

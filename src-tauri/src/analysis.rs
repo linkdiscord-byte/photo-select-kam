@@ -32,6 +32,74 @@ pub struct ImageAnalysisResult {
     pub dhash: String,
 }
 
+use crate::gpu_engine::{evaluate_luma_with_active_backend, GpuEngineState};
+
+/// Analyzes a decoded photograph (JPEG, PNG, WebP, or decoded CR2 preview) for sharpness (blur detection),
+/// brightness/exposure, perceptual dHash, and overall quality score for best-photo selection.
+/// When verified GPU acceleration is active, offloads Laplacian/luminance evaluation to the active GPU backend
+/// with automatic per-image fallback to CPU.
+pub fn analyze_decoded_image_with_gpu(
+    img: &DynamicImage,
+    thresholds: &QualityThresholds,
+    gpu_state: Option<&GpuEngineState>,
+) -> ImageAnalysisResult {
+    if let Some(gpu) = gpu_state {
+        let analysis_img = if img.width() > 512 || img.height() > 512 {
+            img.resize(512, 512, FilterType::Triangle)
+        } else {
+            img.clone()
+        };
+        let gray = analysis_img.to_luma8();
+        let w = gray.width() as usize;
+        let h = gray.height() as usize;
+        let pixels = gray.as_raw();
+
+        if let Some(gpu_metrics) = evaluate_luma_with_active_backend(gpu, pixels, w, h) {
+            // gpu_metrics = [mean_abs_lap, mean_sq_lap, mean_luma_0_to_1]
+            // Laplacian variance on 0..255 pixel scale = (mean_sq_lap * 255^2)
+            let laplacian_var = (gpu_metrics[1] as f64) * 255.0 * 255.0;
+            let sharpness_score = ((laplacian_var.sqrt() / 22.0) * 100.0).clamp(0.0, 100.0);
+            let (mean_brightness, clipped_dark_ratio, clipped_bright_ratio) =
+                compute_exposure_metrics(pixels);
+
+            let exposure_status = if mean_brightness < thresholds.dark_brightness_threshold
+                || clipped_dark_ratio > 0.65
+            {
+                "Too Dark".to_string()
+            } else if mean_brightness > thresholds.bright_brightness_threshold
+                || clipped_bright_ratio > 0.55
+            {
+                "Too Bright".to_string()
+            } else {
+                "Normal".to_string()
+            };
+
+            let is_blurry = sharpness_score < thresholds.blur_sharpness_threshold;
+            let dist_from_mid = (mean_brightness - 50.0).abs();
+            let base_exposure_score = (100.0 - dist_from_mid * 1.4).clamp(0.0, 100.0);
+            let clip_penalty =
+                (clipped_dark_ratio.max(clipped_bright_ratio) * 40.0).clamp(0.0, 40.0);
+            let exposure_score = (base_exposure_score - clip_penalty).clamp(0.0, 100.0);
+            let quality_score = (sharpness_score * 0.70 + exposure_score * 0.30).clamp(0.0, 100.0);
+            let selection_status =
+                classify_selection(quality_score, is_blurry, &exposure_status, thresholds);
+            let dhash = compute_dhash(&analysis_img);
+
+            return ImageAnalysisResult {
+                sharpness_score: round_1(sharpness_score),
+                brightness_score: round_1(mean_brightness),
+                quality_score: round_1(quality_score),
+                is_blurry,
+                exposure_status,
+                selection_status,
+                dhash,
+            };
+        }
+    }
+
+    analyze_decoded_image(img, thresholds)
+}
+
 /// Analyzes a decoded photograph (JPEG, PNG, WebP, or decoded CR2 preview) for sharpness (blur detection),
 /// brightness/exposure, perceptual dHash, and overall quality score for best-photo selection.
 pub fn analyze_decoded_image(
