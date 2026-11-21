@@ -2,6 +2,7 @@
 
 mod analysis;
 mod commands;
+mod lightroom;
 mod raw_cr2;
 
 fn main() {
@@ -15,7 +16,12 @@ fn main() {
             commands::cancel_scan,
             commands::get_photo_preview,
             commands::clear_thumbnail_cache,
-            commands::export_cull_csv
+            commands::export_cull_csv,
+            lightroom::get_lightroom_config,
+            lightroom::save_lightroom_config,
+            lightroom::test_lightroom_connection,
+            lightroom::send_to_lightroom,
+            lightroom::open_folder_in_explorer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

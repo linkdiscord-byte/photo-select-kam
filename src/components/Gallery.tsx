@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
-import { Award, AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
+import { Award, AlertTriangle, Check, CheckCircle2, XCircle } from 'lucide-react';
 import type { PhotoItem, SelectionStatus, SortMode } from '../types/photo';
 
 const PAGE_SIZE = 80;
@@ -8,9 +8,11 @@ const PAGE_SIZE = 80;
 interface GalleryProps {
   photos: PhotoItem[];
   bestPhotoIds: Set<string>;
+  selectedIds: Set<string>;
   sortMode: SortMode;
   onSortModeChange: (mode: SortMode) => void;
   onSelectPhoto: (photo: PhotoItem) => void;
+  onToggleSelect: (id: string) => void;
   onStatusChange: (id: string, status: SelectionStatus) => void;
 }
 
@@ -18,13 +20,17 @@ function PhotoCard({
   photo,
   runningInTauri,
   isBestPhoto,
+  isSelected,
   onSelect,
+  onToggleSelect,
   onStatusChange,
 }: {
   photo: PhotoItem;
   runningInTauri: boolean;
   isBestPhoto: boolean;
+  isSelected: boolean;
   onSelect: () => void;
+  onToggleSelect: () => void;
   onStatusChange: (id: string, status: SelectionStatus) => void;
 }) {
   const [failed, setFailed] = useState(false);
@@ -41,30 +47,38 @@ function PhotoCard({
         : 'bg-amber-500/20 text-amber-300 border-amber-500/40';
 
   return (
-    <div className="bg-neutral-900 border border-neutral-800 hover:border-neutral-700 p-2.5 rounded-lg flex flex-col">
-      <button
-        type="button"
-        onClick={onSelect}
-        className="relative aspect-square bg-neutral-950 rounded mb-2 flex items-center justify-center overflow-hidden text-neutral-500 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
-      >
-        {photo.error || failed || !src ? (
-          <div className="p-2 text-center">
-            <AlertTriangle size={20} className="mx-auto mb-1 text-amber-400" />
-            <span className="block text-[11px] text-neutral-400">
-              {photo.error ? 'Decode Error' : 'Preview unavailable'}
-            </span>
-          </div>
-        ) : (
-          <img
-            src={src}
-            alt={photo.fileName}
-            loading="lazy"
-            className="w-full h-full object-cover"
-            onError={() => setFailed(true)}
-          />
-        )}
+    <div
+      className={`bg-neutral-900 border p-2.5 rounded-lg flex flex-col transition-colors ${
+        isSelected
+          ? 'border-blue-500 ring-1 ring-blue-500/40'
+          : 'border-neutral-800 hover:border-neutral-700'
+      }`}
+    >
+      <div className="relative aspect-square bg-neutral-950 rounded mb-2 overflow-hidden">
+        <button
+          type="button"
+          onClick={onSelect}
+          className="w-full h-full flex items-center justify-center text-neutral-500 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+        >
+          {photo.error || failed || !src ? (
+            <div className="p-2 text-center">
+              <AlertTriangle size={20} className="mx-auto mb-1 text-amber-400" />
+              <span className="block text-[11px] text-neutral-400">
+                {photo.error ? 'Decode Error' : 'Preview unavailable'}
+              </span>
+            </div>
+          ) : (
+            <img
+              src={src}
+              alt={photo.fileName}
+              loading="lazy"
+              className="w-full h-full object-cover"
+              onError={() => setFailed(true)}
+            />
+          )}
+        </button>
 
-        <div className="absolute top-1.5 left-1.5 flex gap-1">
+        <div className="absolute top-1.5 left-1.5 flex gap-1 pointer-events-none">
           <span
             className={`text-[10px] uppercase px-1.5 py-0.5 rounded font-mono ${
               photo.isRaw
@@ -82,12 +96,31 @@ function PhotoCard({
           )}
         </div>
 
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={isSelected}
+          aria-label={`Select ${photo.fileName} for Lightroom export`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleSelect();
+          }}
+          title={isSelected ? 'Deselect photo' : 'Select photo for Lightroom'}
+          className={`absolute top-1.5 right-1.5 w-6 h-6 rounded flex items-center justify-center border transition-colors ${
+            isSelected
+              ? 'bg-blue-600 border-blue-400 text-white shadow'
+              : 'bg-black/65 border-neutral-500/80 text-transparent hover:border-white hover:bg-black/80'
+          }`}
+        >
+          <Check size={13} strokeWidth={3} />
+        </button>
+
         {photo.qualityScore !== null && (
-          <span className="absolute bottom-1.5 right-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded bg-black/75 text-neutral-100">
+          <span className="absolute bottom-1.5 right-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded bg-black/75 text-neutral-100 pointer-events-none">
             Q:{photo.qualityScore.toFixed(0)} · S:{photo.sharpnessScore?.toFixed(0) ?? '-'}
           </span>
         )}
-      </button>
+      </div>
 
       <p className="text-xs font-medium truncate text-neutral-100" title={photo.fileName}>
         {photo.fileName}
@@ -174,9 +207,11 @@ function PhotoCard({
 export default function Gallery({
   photos,
   bestPhotoIds,
+  selectedIds,
   sortMode,
   onSortModeChange,
   onSelectPhoto,
+  onToggleSelect,
   onStatusChange,
 }: GalleryProps) {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -232,7 +267,9 @@ export default function Gallery({
             photo={photo}
             runningInTauri={runningInTauri}
             isBestPhoto={bestPhotoIds.has(photo.id)}
+            isSelected={selectedIds.has(photo.id)}
             onSelect={() => onSelectPhoto(photo)}
+            onToggleSelect={() => onToggleSelect(photo.id)}
             onStatusChange={onStatusChange}
           />
         ))}

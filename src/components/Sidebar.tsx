@@ -7,6 +7,7 @@ import {
   XOctagon,
   SlidersHorizontal,
   RefreshCw,
+  Settings2,
 } from 'lucide-react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -22,18 +23,22 @@ interface SidebarProps {
   photos: PhotoItem[];
   activeFilter: FilterMode;
   thresholds: QualityThresholds;
+  lightroomConfigured: boolean;
   onFilterChange: (filter: FilterMode) => void;
   onThresholdsChange: (thresholds: QualityThresholds) => void;
   onPhotosLoaded: (photos: PhotoItem[]) => void;
+  onOpenLightroomSettings: () => void;
 }
 
 export default function Sidebar({
   photos,
   activeFilter,
   thresholds,
+  lightroomConfigured,
   onFilterChange,
   onThresholdsChange,
   onPhotosLoaded,
+  onOpenLightroomSettings,
 }: SidebarProps) {
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -378,6 +383,26 @@ export default function Sidebar({
             )}
           </div>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenLightroomSettings}
+          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs text-neutral-200 bg-neutral-800/70 hover:bg-neutral-800 border border-neutral-800"
+        >
+          <span className="flex items-center gap-1.5">
+            <Settings2 size={13} />
+            Lightroom Settings
+          </span>
+          <span
+            className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
+              lightroomConfigured
+                ? 'bg-emerald-600/20 text-emerald-300'
+                : 'bg-neutral-900 text-neutral-400'
+            }`}
+          >
+            {lightroomConfigured ? 'Ready' : 'Setup'}
+          </span>
+        </button>
 
         {photos.length > 0 && (
           <button
