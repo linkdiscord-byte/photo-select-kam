@@ -14,6 +14,15 @@
     <div id="root"></div>
     <script>
       (function () {
+        function isExtensionError(source, detail) {
+          var text = (String(source || '') + '\n' + String(detail || '')).toLowerCase();
+          return (
+            text.indexOf('chrome-extension://') !== -1 ||
+            text.indexOf('moz-extension://') !== -1 ||
+            text.indexOf('safari-extension://') !== -1 ||
+            text.indexOf('failed to connect to metamask') !== -1
+          );
+        }
         function showFatalError(title, detail) {
           var root = document.getElementById('root');
           if (!root || root.childElementCount > 0) return;
@@ -25,10 +34,20 @@
             '</pre></div>';
         }
         window.addEventListener('error', function (e) {
-          showFatalError('Application Startup Error', e.error ? (e.error.stack || e.error.message) : e.message);
+          var detail = e.error ? (e.error.stack || e.error.message) : e.message;
+          if (isExtensionError(e.filename, detail)) {
+            e.preventDefault();
+            return;
+          }
+          showFatalError('Application Startup Error', detail);
         });
         window.addEventListener('unhandledrejection', function (e) {
-          showFatalError('Unhandled Startup Error', e.reason && e.reason.stack ? e.reason.stack : e.reason);
+          var detail = e.reason && e.reason.stack ? e.reason.stack : e.reason;
+          if (isExtensionError('', detail)) {
+            e.preventDefault();
+            return;
+          }
+          showFatalError('Unhandled Startup Error', detail);
         });
       })();
     </script>

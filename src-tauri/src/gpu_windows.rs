@@ -21,7 +21,7 @@ mod imp {
     use std::mem::ManuallyDrop;
     use std::time::Instant;
     use windows::core::{Interface, GUID, HRESULT, HSTRING, PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HMODULE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{
         ID3DBlob, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -52,7 +52,7 @@ mod imp {
         DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
         DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
     };
-    use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
     struct DynamicDll(HMODULE);
@@ -409,8 +409,7 @@ mod imp {
                         Err(_) => break,
                     };
 
-                    let mut desc = DXGI_ADAPTER_DESC1::default();
-                    if adapter.GetDesc1(&mut desc).is_ok() {
+                    if let Ok(desc) = adapter.GetDesc1() {
                         let name_len = desc
                             .Description
                             .iter()
@@ -808,7 +807,7 @@ void CSMain(uint3 DTid : SV_DispatchThreadID) {
             let hr = D3DCompile(
                 LAPLACIAN_HLSL.as_ptr() as *const c_void,
                 LAPLACIAN_HLSL.len(),
-                None,
+                PCSTR::null(),
                 None,
                 None,
                 PCSTR(c"CSMain".as_ptr() as *const u8),

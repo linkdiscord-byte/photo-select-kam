@@ -16,6 +16,7 @@ pub struct OnnxModelValidation {
 
 #[derive(Debug, Clone)]
 pub struct LoadedOnnxModel {
+    #[allow(dead_code)]
     pub bytes: Vec<u8>,
     pub validation: OnnxModelValidation,
 }

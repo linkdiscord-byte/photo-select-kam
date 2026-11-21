@@ -1,6 +1,6 @@
 use crate::gpu_profiles::{
     build_profile_spec, pick_best_adapter, select_execution_plan, ExecutionBackendKind,
-    GpuAdapterInfo, GpuCompatibilityReport, ModelProfileSpec, RuntimeCapabilities, TestStepResult,
+    GpuAdapterInfo, GpuCompatibilityReport, RuntimeCapabilities, TestStepResult,
 };
 use crate::gpu_windows::{detect_system_gpus_and_runtime, execute_gpu_inference};
 use crate::onnx_model::{load_and_validate_onnx_model, run_cpu_reference_tensor_eval};
