@@ -1,9 +1,12 @@
 {
-  "$schema": "../node_modules/@tauri-apps/cli/schema.json",
-  "identifier": "com.photoselect.ai",
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "identifier": "default",
+  "description": "Capability for the main window",
+  "windows": ["main"],
   "permissions": [
     "core:default",
-    "fs:default",
-    "dialog:default"
+    "dialog:default",
+    "dialog:allow-open",
+    "fs:default"
   ]
 }

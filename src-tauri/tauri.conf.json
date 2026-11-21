@@ -1,5 +1,5 @@
 {
-  "$schema": "../node_modules/@tauri-apps/cli/schema.json",
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "PhotoSelect AI",
   "version": "0.1.0",
   "identifier": "com.photoselect.ai",
@@ -17,6 +17,22 @@
     ]
   },
   "app": {
-    "windows": [{ "title": "PhotoSelect AI", "width": 1200, "height": 800 }]
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "PhotoSelect AI",
+        "width": 1200,
+        "height": 800,
+        "backgroundColor": "#0a0a0a"
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
+    }
   }
 }
