@@ -83,7 +83,7 @@ export default function Sidebar({
   const systemItems: NavItemConfig[] = [
     {
       id: 'gpu-monitor',
-      label: 'GPU Monitor',
+      label: 'Monitor Performa',
       icon: <Cpu size={16} />,
     },
     {

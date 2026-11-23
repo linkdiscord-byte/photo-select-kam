@@ -7,13 +7,18 @@ import {
   FileImage,
   FolderOpen,
   FolderUp,
+  HardDrive,
   Loader2,
+  RefreshCw,
+  ShieldCheck,
   Trash2,
+  Usb,
 } from 'lucide-react';
 import type {
   ImportInspectionReport,
   ImportSourceSelection,
   RecentFolderMeta,
+  StorageDriveInfo,
 } from '../types/photo';
 
 interface ImportScreenProps {
@@ -21,11 +26,13 @@ interface ImportScreenProps {
   selection: ImportSourceSelection | null;
   recentFolders: string[];
   recentFolderMeta?: Record<string, RecentFolderMeta>;
+  storageDrives: StorageDriveInfo[];
   isInspecting: boolean;
   inspectError: string | null;
   onInspectFolder: (folderPath: string) => Promise<void>;
   onInspectFiles: (filePaths: string[]) => Promise<void>;
   onRemoveRecentFolder: (folderPath: string) => void;
+  onRefreshDrives: () => Promise<void>;
   onContinueToSettings: () => void;
 }
 
@@ -64,15 +71,18 @@ export default function ImportScreen({
   selection,
   recentFolders,
   recentFolderMeta = {},
+  storageDrives,
   isInspecting,
   inspectError,
   onInspectFolder,
   onInspectFiles,
   onRemoveRecentFolder,
+  onRefreshDrives,
   onContinueToSettings,
 }: ImportScreenProps) {
   const [isDragOver, setIsDragOver] = useState(false);
   const [dropNotice, setDropNotice] = useState<string | null>(null);
+  const [refreshingDrives, setRefreshingDrives] = useState(false);
 
   useEffect(() => {
     if (!runningInTauri) return;
@@ -90,7 +100,6 @@ export default function ImportScreen({
           const droppedPaths = event.payload.paths;
           if (droppedPaths && droppedPaths.length > 0) {
             if (droppedPaths.length === 1) {
-              // Try inspecting as folder first; fall back to file list when a single file is dropped
               onInspectFolder(droppedPaths[0]).catch(() => {
                 onInspectFiles(droppedPaths);
               });
@@ -110,7 +119,7 @@ export default function ImportScreen({
     };
   }, [runningInTauri, onInspectFolder, onInspectFiles]);
 
-  const handleSelectFolder = async () => {
+  const handleSelectFolder = async (defaultPath?: string) => {
     setDropNotice(null);
     if (!runningInTauri) {
       setDropNotice('Folder picking requires running PhotoSelect AI in the desktop application.');
@@ -119,7 +128,8 @@ export default function ImportScreen({
     const chosen = await open({
       directory: true,
       multiple: false,
-      title: 'Select Photo Shoot Folder',
+      defaultPath,
+      title: defaultPath ? `Select Folder on ${defaultPath}` : 'Select Photo Shoot Folder',
     });
     if (typeof chosen === 'string' && chosen.trim()) {
       await onInspectFolder(chosen);
@@ -148,17 +158,33 @@ export default function ImportScreen({
     }
   };
 
+  const handleRefresh = async () => {
+    setRefreshingDrives(true);
+    try {
+      await onRefreshDrives();
+    } finally {
+      setRefreshingDrives(false);
+    }
+  };
+
   const inspection: ImportInspectionReport | null = selection?.inspection ?? null;
   const hasSelectedPhotos = Boolean(inspection && inspection.totalFiles > 0);
   const previewFiles = inspection ? inspection.sampleFiles.slice(0, 8) : [];
 
   return (
-    <div className="max-w-[1040px] mx-auto space-y-8 py-2">
+    <div className="max-w-[1040px] mx-auto space-y-7 py-2">
       {/* Page Header */}
-      <header className="space-y-1">
-        <h1 className="text-2xl font-bold tracking-tight text-ps-navy">Add Photos</h1>
-        <p className="text-sm text-ps-muted">
-          Select photos or a folder to begin AI-powered photo culling.
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-bold tracking-tight text-ps-navy">Add Photos</h1>
+          <p className="text-sm text-ps-muted">
+            Select photos or a folder from any drive to begin AI-powered photo culling.
+          </p>
+        </div>
+
+        <p className="text-xs text-ps-muted inline-flex items-center gap-1.5">
+          <ShieldCheck size={14} className="text-ps-blue shrink-0" />
+          <span>Direct read-only access · Originals stay untouched on source drive</span>
         </p>
       </header>
 
@@ -178,7 +204,7 @@ export default function ImportScreen({
             );
           }
         }}
-        className={`ps-card px-6 py-14 sm:px-10 border-2 border-dashed transition-colors text-center space-y-6 ${
+        className={`ps-card px-6 py-12 sm:px-10 border-2 border-dashed transition-colors text-center space-y-5 ${
           isDragOver
             ? 'border-ps-blue bg-ps-bg-soft'
             : 'border-ps-blue/40 hover:border-ps-blue/70 bg-ps-card'
@@ -192,14 +218,16 @@ export default function ImportScreen({
           <h2 className="text-lg font-bold text-ps-navy">
             {isInspecting ? 'Inspecting photographs...' : 'Drag & drop photographs here'}
           </h2>
-          <p className="text-sm text-ps-muted">Or select files from your computer</p>
+          <p className="text-sm text-ps-muted">
+            Choose directly from SD Card, USB Drive, D:, E:, F:, or any local folder
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
           <button
             type="button"
             disabled={isInspecting}
-            onClick={handleSelectFolder}
+            onClick={() => handleSelectFolder()}
             className="px-5 py-2.5 rounded-xl bg-ps-blue hover:bg-ps-blue-hover disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <FolderOpen size={16} />
@@ -217,6 +245,59 @@ export default function ImportScreen({
           </button>
         </div>
       </section>
+
+      {/* Connected Drives & SD Cards Quick Access */}
+      {storageDrives.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <h2 className="text-base font-bold text-ps-navy">Connected Drives & Cards</h2>
+              <p className="text-xs text-ps-muted">
+                Open a drive directly to select your shoot folder without copying files to C:.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={refreshingDrives}
+              onClick={handleRefresh}
+              className="px-3 py-1.5 rounded-xl bg-ps-card hover:bg-ps-bg-soft border border-ps-border text-xs font-semibold text-ps-text inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <RefreshCw size={13} className={refreshingDrives ? 'animate-spin' : ''} />
+              <span>Refresh Drives</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {storageDrives.map((drive) => {
+              const isRemovable = drive.driveType === 'removable';
+              return (
+                <button
+                  key={drive.driveLetter}
+                  type="button"
+                  disabled={isInspecting}
+                  onClick={() => handleSelectFolder(drive.driveLetter)}
+                  className="ps-card p-3.5 flex items-start gap-3 text-left hover:border-ps-blue/60 hover:bg-ps-bg-soft transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <div className="w-9 h-9 rounded-lg bg-ps-bg border border-ps-border flex items-center justify-center text-ps-blue shrink-0">
+                    {isRemovable ? <Usb size={17} /> : <HardDrive size={17} />}
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="text-sm font-semibold text-ps-navy truncate">
+                      {drive.label} ({drive.driveLetter.replace(/[\\]+$/, '')})
+                    </p>
+                    <p className="text-[11px] text-ps-muted truncate">{drive.driveTypeLabel}</p>
+                    {drive.totalBytes > 0 && (
+                      <p className="text-[11px] text-ps-muted tabular-nums">
+                        {formatBytes(drive.freeBytes)} free of {formatBytes(drive.totalBytes)}
+                      </p>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Error / Runtime Notice */}
       {(inspectError || dropNotice) && (
@@ -239,6 +320,15 @@ export default function ImportScreen({
                   {inspection.totalFiles}{' '}
                   {inspection.totalFiles === 1 ? 'photograph' : 'photographs'} detected
                 </span>
+                {inspection.driveRoot && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {inspection.driveType === 'removable' ? 'SD Card / USB' : 'Drive'}{' '}
+                      {inspection.driveRoot}
+                    </span>
+                  </>
+                )}
                 {inspection.cr2Count > 0 && (
                   <>
                     <span aria-hidden="true">·</span>

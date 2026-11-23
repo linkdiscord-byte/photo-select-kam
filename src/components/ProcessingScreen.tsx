@@ -1,15 +1,21 @@
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Circle,
   Cpu,
   FileImage,
   Loader2,
+  Play,
   XCircle,
 } from 'lucide-react';
-import type { GpuCompatibilityReport, HardwareMetricsSnapshot, PipelineProfileReport } from '../types/gpu';
-import type { ScanProgress } from '../types/photo';
+import type {
+  GpuCompatibilityReport,
+  HardwareMetricsSnapshot,
+  PipelineProfileReport,
+} from '../types/gpu';
+import type { PersistedSessionState, ScanProgress } from '../types/photo';
 
 export interface ProcessedFeedEntry {
   fileName: string;
@@ -28,7 +34,11 @@ interface ProcessingScreenProps {
   lastProfile: PipelineProfileReport | null;
   workerCount: number;
   photoCount: number;
+  disconnectedDrive: string | null;
+  savedSession: PersistedSessionState | null;
   onCancelScan: () => void;
+  onResumeSession: () => void;
+  onDiscardSavedSession: () => void;
   onContinueToReview: () => void;
   onOpenGpuMonitor: () => void;
 }
@@ -52,18 +62,52 @@ export default function ProcessingScreen({
   lastProfile,
   workerCount,
   photoCount,
+  disconnectedDrive,
+  savedSession,
   onCancelScan,
+  onResumeSession,
+  onDiscardSavedSession,
   onContinueToReview,
   onOpenGpuMonitor,
 }: ProcessingScreenProps) {
-  const processed = scanProgress?.processed ?? (isScanning ? 0 : photoCount);
-  const total = scanProgress?.total ?? (isScanning ? 0 : photoCount);
+  const isDriveDisconnected =
+    !isScanning &&
+    (Boolean(disconnectedDrive) ||
+      Boolean(scanProgress?.driveDisconnected) ||
+      savedSession?.status === 'paused_drive_disconnected');
+
+  const isCompleted =
+    !isScanning &&
+    !scanError &&
+    !scanProgress?.cancelled &&
+    !isDriveDisconnected &&
+    photoCount > 0;
+  const isCancelled = !isScanning && Boolean(scanProgress?.cancelled) && !isDriveDisconnected;
+  const hasError = !isScanning && Boolean(scanError) && !isDriveDisconnected;
+
+  const processed =
+    scanProgress?.processed ??
+    (isDriveDisconnected && savedSession
+      ? savedSession.completedPhotos.length
+      : isScanning
+        ? 0
+        : photoCount);
+  const total =
+    scanProgress?.total ??
+    (isDriveDisconnected && savedSession
+      ? savedSession.allSourcePaths.length
+      : isScanning
+        ? 0
+        : photoCount);
   const pct =
     total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : isScanning ? 0 : 100;
 
-  const isCompleted = !isScanning && !scanError && !scanProgress?.cancelled && photoCount > 0;
-  const isCancelled = !isScanning && Boolean(scanProgress?.cancelled);
-  const hasError = !isScanning && Boolean(scanError);
+  const disconnectedDriveName =
+    disconnectedDrive ??
+    scanProgress?.disconnectedDrive ??
+    savedSession?.disconnectedDrive ??
+    savedSession?.sourceDriveRoot ??
+    'Drive sumber';
 
   const stageNames = [
     'Starting up',
@@ -80,7 +124,7 @@ export default function ProcessingScreen({
   ];
 
   const getStageState = (idx: number): StageState => {
-    if (hasError) {
+    if (hasError || isDriveDisconnected) {
       if (idx <= 3) return 'completed';
       if (idx === 4) return 'failed';
       return 'pending';
@@ -97,7 +141,6 @@ export default function ProcessingScreen({
       return 'pending';
     }
 
-    // Active scanning phase mapping driven truthfully by real progress ratios
     if (total === 0) {
       if (idx === 0) return 'completed';
       if (idx <= 3) return 'running';
@@ -111,22 +154,23 @@ export default function ProcessingScreen({
       return 'pending';
     }
 
-    // processed === total while backend finishes dHash similarity clustering & report aggregation
     if (idx <= 8) return 'completed';
     return 'running';
   };
 
-  const headline = hasError
-    ? 'Processing encountered an error'
-    : isCancelled
-      ? 'Processing cancelled by user'
-      : isCompleted
-        ? 'Analysis complete — ready for review'
-        : total === 0
-          ? 'Preparing folder & GPU runtime...'
-          : processed >= total
-            ? 'Clustering similar photos & finalizing report...'
-            : 'Analyzing image content...';
+  const headline = isDriveDisconnected
+    ? `Drive ${disconnectedDriveName} terputus — progres sesi tersimpan aman`
+    : hasError
+      ? 'Processing encountered an error'
+      : isCancelled
+        ? 'Processing cancelled by user'
+        : isCompleted
+          ? 'Analysis complete — ready for review'
+          : total === 0
+            ? 'Preparing folder & hardware runtime...'
+            : processed >= total
+              ? 'Clustering similar photos & finalizing report...'
+              : 'Analyzing image content...';
 
   return (
     <div className="max-w-[1220px] mx-auto space-y-5">
@@ -140,8 +184,7 @@ export default function ProcessingScreen({
             </h1>
           </div>
           <p className="text-xs text-ps-muted">
-            {scanProgress?.activeBackend ?? gpuReport?.activeBackendName ?? 'Auto'} · Batch size{' '}
-            {scanProgress?.batchSize ?? gpuReport?.activeProfile.batchSize ?? 1}
+            {scanProgress?.activeBackend ?? gpuReport?.activeBackendName ?? 'Auto'} · Direct read-only source access
           </p>
         </div>
 
@@ -166,7 +209,7 @@ export default function ProcessingScreen({
             <button
               type="button"
               onClick={onCancelScan}
-              className="px-4 py-2.5 rounded-xl bg-ps-error-bg hover:bg-ps-error-bg text-ps-error border border-ps-error-border text-xs font-bold tracking-wide transition-colors"
+              className="px-4 py-2.5 rounded-xl bg-ps-error-bg hover:bg-ps-error-bg text-ps-error border border-ps-error-border text-xs font-bold tracking-wide transition-colors cursor-pointer"
             >
               CANCEL
             </button>
@@ -175,7 +218,7 @@ export default function ProcessingScreen({
               <button
                 type="button"
                 onClick={onContinueToReview}
-                className="px-5 py-2.5 rounded-xl bg-ps-success hover:bg-ps-success text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-colors"
+                className="px-5 py-2.5 rounded-xl bg-ps-success hover:bg-ps-success text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-colors cursor-pointer"
               >
                 <span>Open Review Workspace</span>
                 <ArrowRight size={14} />
@@ -184,6 +227,45 @@ export default function ProcessingScreen({
           )}
         </div>
       </div>
+
+      {/* Removable Drive Disconnected Recovery Alert */}
+      {isDriveDisconnected && (
+        <section className="p-5 rounded-[14px] bg-ps-warn-bg border border-ps-warn-border flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0">
+            <AlertTriangle size={20} className="text-ps-warning shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <h2 className="text-sm font-bold text-ps-navy">
+                SD Card / Drive ({disconnectedDriveName}) dilepas saat proses berjalan
+              </h2>
+              <p className="text-xs text-ps-warn-text leading-relaxed">
+                Pemrosesan dihentikan dengan aman tanpa menghapus foto asli. Sebanyak{' '}
+                <strong className="font-mono">{processed}</strong> dari{' '}
+                <strong className="font-mono">{total}</strong> foto sudah tersimpan. Sambungkan kembali drive sumber lalu klik Lanjutkan.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onResumeSession}
+              className="px-4 py-2.5 rounded-xl bg-ps-blue hover:bg-ps-blue-hover text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Play size={13} fill="currentColor" />
+              <span>Sambungkan Ulang & Lanjutkan</span>
+            </button>
+            {savedSession && (
+              <button
+                type="button"
+                onClick={onDiscardSavedSession}
+                className="px-3.5 py-2.5 rounded-xl bg-ps-card hover:bg-ps-bg-soft border border-ps-border text-xs font-semibold text-ps-text transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Hapus Sesi
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {scanError && (
         <div className="p-4 rounded-xl bg-ps-error-bg border border-ps-error-border text-xs text-ps-error-text">
@@ -199,9 +281,11 @@ export default function ProcessingScreen({
             <p className="text-xs font-mono text-ps-muted truncate">
               {scanProgress?.currentFile
                 ? `Current file: ${scanProgress.currentFile}`
-                : isCompleted
-                  ? `Processed ${photoCount} photographs cleanly`
-                  : 'Initializing decode workers...'}
+                : isDriveDisconnected
+                  ? 'Waiting for source drive reconnection...'
+                  : isCompleted
+                    ? `Processed ${photoCount} photographs cleanly`
+                    : 'Initializing decode workers...'}
             </p>
           </div>
 
@@ -226,11 +310,13 @@ export default function ProcessingScreen({
         <div className="w-full h-3.5 rounded-full bg-ps-bg border border-ps-border overflow-hidden">
           <div
             className={`h-full rounded-full transition-all duration-300 ${
-              hasError
-                ? 'bg-ps-error'
-                : isCompleted
-                  ? 'bg-ps-success'
-                  : 'bg-ps-blue'
+              isDriveDisconnected
+                ? 'bg-ps-warning'
+                : hasError
+                  ? 'bg-ps-error'
+                  : isCompleted
+                    ? 'bg-ps-success'
+                    : 'bg-ps-blue'
             }`}
             style={{ width: `${pct}%` }}
           />
@@ -250,7 +336,6 @@ export default function ProcessingScreen({
 
       {/* Two-Column Pipeline Stages & Live Hardware + Recent Feed */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Processing Stages Checklist */}
         <section className="lg:col-span-7 ps-card p-5 space-y-3">
           <h3 className="text-sm font-bold text-ps-navy pb-2 border-b border-ps-border">
             Pipeline Processing Stages
@@ -305,9 +390,7 @@ export default function ProcessingScreen({
           </div>
         </section>
 
-        {/* Right Column: Compact Hardware Monitor + Recently Processed */}
         <div className="lg:col-span-5 space-y-5">
-          {/* Compact Hardware Monitor */}
           <section className="ps-card p-5 space-y-3.5">
             <div className="flex items-center justify-between pb-2 border-b border-ps-border">
               <div className="flex items-center gap-2">
@@ -317,7 +400,7 @@ export default function ProcessingScreen({
               <button
                 type="button"
                 onClick={onOpenGpuMonitor}
-                className="text-xs font-semibold text-ps-blue hover:underline"
+                className="text-xs font-semibold text-ps-blue hover:underline cursor-pointer"
               >
                 Full Details
               </button>
@@ -354,15 +437,8 @@ export default function ProcessingScreen({
                 </p>
               </div>
             </div>
-
-            {telemetry?.telemetryNote && (
-              <p className="text-[11px] text-ps-muted leading-relaxed">
-                {telemetry.telemetryNote}
-              </p>
-            )}
           </section>
 
-          {/* Recently Processed Feed */}
           <section className="ps-card p-5 space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-ps-border">
               <h3 className="text-sm font-bold text-ps-navy">Recently Processed</h3>

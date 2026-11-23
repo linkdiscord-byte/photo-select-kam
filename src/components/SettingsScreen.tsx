@@ -1,7 +1,10 @@
+import { open } from '@tauri-apps/plugin-dialog';
 import {
   Check,
   ChevronDown,
   ChevronRight,
+  FolderOpen,
+  HardDrive,
   Loader2,
   RotateCcw,
   Trash2,
@@ -13,21 +16,33 @@ import {
   type ProcessingMode,
   type QualityThresholds,
   type ThemeMode,
+  type WorkspaceStorageInfo,
 } from '../types/photo';
 
 interface SettingsScreenProps {
+  runningInTauri: boolean;
   themeMode: ThemeMode;
   processingMode: ProcessingMode;
   thresholds: QualityThresholds;
+  storageConfig: WorkspaceStorageInfo | null;
+  gpuPreference: string;
+  activeBackendName: string;
   onPreviewThemeMode: (mode: ThemeMode) => void;
-  onSaveSettings: (settings: PersistedAppSettings) => Promise<void>;
+  onSaveSettings: (settings: PersistedAppSettings, gpuPreference: string) => Promise<void>;
   onResetSettings: () => Promise<void>;
   onClearThumbnailCache: () => Promise<number>;
+  onChangeWorkingDirectory: (workingDir: string) => Promise<void>;
+  onResetWorkingDirectory: () => Promise<void>;
 }
 
 type SharpnessLevel = 'low' | 'balanced' | 'high';
-type RecommendationStyle = 'relaxed' | 'balanced' | 'strict';
 type SimilarityTolerance = 'tight' | 'standard' | 'broad';
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
 
 function sharpnessLevelFromThreshold(value: number): SharpnessLevel {
   if (value <= 19) return 'low';
@@ -41,16 +56,16 @@ function thresholdFromSharpnessLevel(level: SharpnessLevel): number {
   return 25;
 }
 
-function recommendationStyleFromThreshold(value: number): RecommendationStyle {
-  if (value < 54) return 'relaxed';
-  if (value > 67) return 'strict';
-  return 'balanced';
+// Maps recommendedScoreThreshold (35..90) <-> intuitive target recommendation percentage (65%..10%)
+function percentageFromScoreThreshold(scoreThreshold: number): number {
+  const clamped = Math.min(90, Math.max(35, scoreThreshold));
+  // 35 -> 65%, 60 -> 35%, 74 -> 20%, 90 -> 10%
+  return Math.round(65 - ((clamped - 35) / 55) * 55);
 }
 
-function thresholdFromRecommendationStyle(style: RecommendationStyle): number {
-  if (style === 'relaxed') return 48;
-  if (style === 'strict') return 74;
-  return 60;
+function scoreThresholdFromPercentage(pct: number): number {
+  const clamped = Math.min(65, Math.max(10, pct));
+  return Math.round(35 + ((65 - clamped) / 55) * 55);
 }
 
 function similarityToleranceFromThreshold(value: number): SimilarityTolerance {
@@ -112,21 +127,32 @@ function SwitchToggle({
 }
 
 export default function SettingsScreen({
+  runningInTauri,
   themeMode,
   processingMode,
   thresholds,
+  storageConfig,
+  gpuPreference,
+  activeBackendName,
   onPreviewThemeMode,
   onSaveSettings,
   onResetSettings,
   onClearThumbnailCache,
+  onChangeWorkingDirectory,
+  onResetWorkingDirectory,
 }: SettingsScreenProps) {
   const [draftTheme, setDraftTheme] = useState<ThemeMode>(themeMode);
   const [draftProcessingMode, setDraftProcessingMode] = useState<ProcessingMode>(processingMode);
   const [draftThresholds, setDraftThresholds] = useState<QualityThresholds>(thresholds);
+  const [draftGpuPref, setDraftGpuPref] = useState<string>(gpuPreference || 'auto');
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
 
   const [isSaving, setIsSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [isUpdatingDir, setIsUpdatingDir] = useState(false);
+  const [storageNotice, setStorageNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
   const [isClearingCache, setIsClearingCache] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
 
@@ -142,6 +168,10 @@ export default function SettingsScreen({
     setDraftThresholds(thresholds);
   }, [thresholds]);
 
+  useEffect(() => {
+    setDraftGpuPref(gpuPreference || 'auto');
+  }, [gpuPreference]);
+
   const updateThreshold = <K extends keyof QualityThresholds>(
     key: K,
     value: QualityThresholds[K],
@@ -153,6 +183,7 @@ export default function SettingsScreen({
   const isDirty =
     draftTheme !== themeMode ||
     draftProcessingMode !== processingMode ||
+    draftGpuPref !== (gpuPreference || 'auto') ||
     JSON.stringify(draftThresholds) !== JSON.stringify(thresholds);
 
   const handleThemeSelect = (mode: ThemeMode) => {
@@ -161,15 +192,71 @@ export default function SettingsScreen({
     onPreviewThemeMode(mode);
   };
 
+  const handlePickWorkingDirectory = async () => {
+    setStorageNotice(null);
+    if (!runningInTauri) {
+      setStorageNotice({
+        type: 'err',
+        text: 'Pemilihan folder kerja memerlukan aplikasi desktop PhotoSelect AI.',
+      });
+      return;
+    }
+    const chosen = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: storageConfig?.effectiveWorkingDir,
+      title: 'Pilih Working Directory (Folder Cache, Thumbnail & Sesi)',
+    });
+    if (typeof chosen === 'string' && chosen.trim()) {
+      setIsUpdatingDir(true);
+      try {
+        await onChangeWorkingDirectory(chosen);
+        setStorageNotice({
+          type: 'ok',
+          text: 'Working Directory berhasil diperbarui. Thumbnail, preview, dan cache akan disimpan di lokasi baru.',
+        });
+      } catch (err) {
+        setStorageNotice({
+          type: 'err',
+          text: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setIsUpdatingDir(false);
+      }
+    }
+  };
+
+  const handleResetWorkingDir = async () => {
+    setStorageNotice(null);
+    setIsUpdatingDir(true);
+    try {
+      await onResetWorkingDirectory();
+      setStorageNotice({
+        type: 'ok',
+        text: 'Working Directory dikembalikan ke lokasi bawaan sistem.',
+      });
+    } catch (err) {
+      setStorageNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setIsUpdatingDir(false);
+    }
+  };
+
   const handleSave = async () => {
     setIsSaving(true);
     setSaveNotice(null);
     try {
-      await onSaveSettings({
-        themeMode: draftTheme,
-        processingMode: draftProcessingMode,
-        thresholds: draftThresholds,
-      });
+      await onSaveSettings(
+        {
+          themeMode: draftTheme,
+          processingMode: draftProcessingMode,
+          thresholds: draftThresholds,
+        },
+        draftGpuPref,
+      );
       setSaveNotice('Preferences saved');
     } catch (err) {
       setSaveNotice(err instanceof Error ? err.message : String(err));
@@ -184,6 +271,7 @@ export default function SettingsScreen({
     try {
       setDraftTheme('light');
       setDraftProcessingMode('automatic');
+      setDraftGpuPref('auto');
       setDraftThresholds({ ...DEFAULT_THRESHOLDS });
       await onResetSettings();
       setSaveNotice('Default settings restored');
@@ -206,9 +294,7 @@ export default function SettingsScreen({
   };
 
   const sharpnessLevel = sharpnessLevelFromThreshold(draftThresholds.blurSharpnessThreshold);
-  const recommendationStyle = recommendationStyleFromThreshold(
-    draftThresholds.recommendedScoreThreshold,
-  );
+  const targetRecommendPct = percentageFromScoreThreshold(draftThresholds.recommendedScoreThreshold);
   const similarityTolerance = similarityToleranceFromThreshold(
     draftThresholds.similarityThreshold,
   );
@@ -219,6 +305,24 @@ export default function SettingsScreen({
     { id: 'system', label: 'System Default', caption: 'Match Windows appearance' },
   ];
 
+  const computeOptions: { id: string; label: string; description: string }[] = [
+    {
+      id: 'auto',
+      label: 'Automatic (GPU / CPU)',
+      description: `Uses GPU acceleration when available (${activeBackendName}), with safe CPU fallback.`,
+    },
+    {
+      id: 'directml',
+      label: 'Prioritize GPU',
+      description: 'Prefers graphics card acceleration for large batches.',
+    },
+    {
+      id: 'cpu',
+      label: 'CPU Only',
+      description: 'Runs image evaluation strictly on the processor.',
+    },
+  ];
+
   const processingModes: {
     id: ProcessingMode;
     label: string;
@@ -227,29 +331,118 @@ export default function SettingsScreen({
     {
       id: 'automatic',
       label: 'Automatic',
-      description: 'Automatically optimizes processing based on available hardware.',
+      description: 'Balances speed and system responsiveness.',
     },
     {
       id: 'battery',
       label: 'Battery Friendly',
-      description: 'Reduces resource consumption.',
+      description: 'Lowers background load when working unplugged.',
     },
     {
       id: 'performance',
-      label: 'Maximum Performance',
-      description: 'Uses available system resources to accelerate photo analysis.',
+      label: 'Maximum Speed',
+      description: 'Uses full available resources to finish large shoots faster.',
     },
   ];
 
   return (
-    <div className="max-w-[820px] mx-auto space-y-6 py-1">
+    <div className="max-w-[840px] mx-auto space-y-6 py-1">
       {/* Header */}
       <header className="space-y-1">
         <h1 className="text-2xl font-bold tracking-tight text-ps-navy">Settings</h1>
-        <p className="text-sm text-ps-muted">Customize your photo selection experience.</p>
+        <p className="text-sm text-ps-muted">
+          Configure workspace storage, selection standards, and appearance.
+        </p>
       </header>
 
-      {/* A. Appearance */}
+      {/* A. Working Directory (Multi-Drive Storage) */}
+      <section className="ps-card p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="text-base font-bold text-ps-navy">Working Directory</h2>
+            <p className="text-xs text-ps-muted">
+              Choose any drive (D:, E:, external SSD) for thumbnails, previews, cache, temp, and session data so Drive C: stays light.
+            </p>
+          </div>
+          {storageConfig && (
+            <span className="text-[11px] font-semibold text-ps-blue px-2.5 py-1 rounded-lg bg-ps-bg-soft border border-ps-border">
+              {storageConfig.isCustom ? 'Custom Location' : 'Default Location'}
+            </span>
+          )}
+        </div>
+
+        <div className="p-4 rounded-xl bg-ps-bg-soft border border-ps-border space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <HardDrive size={17} className="text-ps-blue shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-0.5">
+                <p
+                  className="text-xs font-mono font-semibold text-ps-navy break-all"
+                  title={storageConfig?.effectiveWorkingDir}
+                >
+                  {storageConfig?.effectiveWorkingDir ?? 'Default Application Cache'}
+                </p>
+                {storageConfig && (
+                  <p className="text-[11px] text-ps-muted tabular-nums">
+                    Drive {storageConfig.driveLabel}
+                    {storageConfig.freeBytes !== null &&
+                      ` · ${formatBytes(storageConfig.freeBytes)} available`}
+                    {' · '}
+                    {storageConfig.writable ? 'Writable' : 'Read-only'}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isUpdatingDir}
+                onClick={handlePickWorkingDirectory}
+                className="px-3.5 py-2 rounded-xl bg-ps-blue hover:bg-ps-blue-hover disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {isUpdatingDir ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <FolderOpen size={13} />
+                )}
+                <span>Select Folder</span>
+              </button>
+
+              {storageConfig?.isCustom && (
+                <button
+                  type="button"
+                  disabled={isUpdatingDir}
+                  onClick={handleResetWorkingDir}
+                  className="px-3 py-2 rounded-xl bg-ps-card hover:bg-ps-bg border border-ps-border text-xs font-semibold text-ps-text transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Reset Default
+                </button>
+              )}
+            </div>
+          </div>
+
+          <p className="text-[11px] text-ps-muted">
+            Subfolders managed automatically: <span className="font-mono">thumbnails/</span> ·{' '}
+            <span className="font-mono">previews/</span> · <span className="font-mono">cache/</span> ·{' '}
+            <span className="font-mono">temp/</span> · <span className="font-mono">sessions/</span>
+          </p>
+        </div>
+
+        {storageNotice && (
+          <p
+            className={`px-3 py-2 rounded-xl border text-xs ${
+              storageNotice.type === 'ok'
+                ? 'bg-ps-success-bg border-ps-success-border text-ps-success-text'
+                : 'bg-ps-error-bg border-ps-error-border text-ps-error-text'
+            }`}
+          >
+            {storageNotice.text}
+          </p>
+        )}
+      </section>
+
+      {/* B. Appearance */}
       <section className="ps-card p-6 space-y-4">
         <div className="space-y-0.5">
           <h2 className="text-base font-bold text-ps-navy">Appearance</h2>
@@ -270,7 +463,6 @@ export default function SettingsScreen({
                     : 'border-ps-border bg-ps-card hover:bg-ps-bg-soft hover:border-ps-border-strong'
                 }`}
               >
-                {/* Miniature visual theme preview */}
                 <div
                   aria-hidden="true"
                   className="h-16 rounded-lg overflow-hidden border border-ps-border flex"
@@ -326,17 +518,80 @@ export default function SettingsScreen({
         </div>
       </section>
 
-      {/* B. Photo Quality */}
+      {/* C. Photo Quality & Recommended Percentage */}
       <section className="ps-card p-6 space-y-6">
         <div className="space-y-0.5">
-          <h2 className="text-base font-bold text-ps-navy">Photo Quality</h2>
+          <h2 className="text-base font-bold text-ps-navy">Photo Quality & Selection</h2>
           <p className="text-xs text-ps-muted">
-            Control how PhotoSelect AI evaluates sharpness, exposure, and top recommendations.
+            Control recommended photo percentage, sharpness sensitivity, and lighting checks.
           </p>
         </div>
 
+        {/* Recommended Photo Percentage */}
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <span className="block text-sm font-medium text-ps-navy">
+                Target Recommended Photos
+              </span>
+              <span className="block text-xs text-ps-muted">
+                Selects roughly the top {targetRecommendPct}% sharpest, best-exposed frames.
+              </span>
+            </div>
+            <span className="text-sm font-bold font-mono tabular-nums text-ps-blue">
+              ~{targetRecommendPct}%
+            </span>
+          </div>
+
+          <input
+            type="range"
+            min={15}
+            max={60}
+            step={5}
+            value={targetRecommendPct}
+            onChange={(e) =>
+              updateThreshold(
+                'recommendedScoreThreshold',
+                scoreThresholdFromPercentage(Number(e.target.value)),
+              )
+            }
+            className="w-full ps-range"
+          />
+
+          <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-ps-bg-soft border border-ps-border">
+            {[
+              { label: 'Strict (~20%)', pct: 20 },
+              { label: 'Balanced (~35%)', pct: 35 },
+              { label: 'Generous (~50%)', pct: 50 },
+            ].map((preset) => {
+              const active = Math.abs(targetRecommendPct - preset.pct) <= 7;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() =>
+                    updateThreshold(
+                      'recommendedScoreThreshold',
+                      scoreThresholdFromPercentage(preset.pct),
+                    )
+                  }
+                  className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-ps-card text-ps-navy shadow-xs border border-ps-border'
+                      : 'text-ps-muted hover:text-ps-navy'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="border-t border-ps-border" />
+
         {/* Blur Detection */}
-        <div className="space-y-3 pt-1">
+        <div className="space-y-3">
           <SwitchToggle
             checked={draftThresholds.enableBlurDetection}
             onChange={(checked) => updateThreshold('enableBlurDetection', checked)}
@@ -424,60 +679,14 @@ export default function SettingsScreen({
             />
           </div>
         </div>
-
-        <div className="border-t border-ps-border" />
-
-        {/* Photo Recommendations */}
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-medium text-ps-navy">Photo recommendations</span>
-            <span className="text-xs text-ps-muted">
-              {recommendationStyle === 'relaxed'
-                ? 'Includes more usable shots'
-                : recommendationStyle === 'strict'
-                  ? 'Selects only standout frames'
-                  : 'Balanced quality standard'}
-            </span>
-          </div>
-          <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-ps-bg-soft border border-ps-border">
-            {(
-              [
-                { id: 'relaxed', label: 'Relaxed' },
-                { id: 'balanced', label: 'Balanced' },
-                { id: 'strict', label: 'Strict' },
-              ] as { id: RecommendationStyle; label: string }[]
-            ).map((opt) => {
-              const active = recommendationStyle === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() =>
-                    updateThreshold(
-                      'recommendedScoreThreshold',
-                      thresholdFromRecommendationStyle(opt.id),
-                    )
-                  }
-                  className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    active
-                      ? 'bg-ps-card text-ps-navy shadow-xs border border-ps-border'
-                      : 'text-ps-muted hover:text-ps-navy'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
       </section>
 
-      {/* C. Similar Photos */}
+      {/* D. Similar Photos */}
       <section className="ps-card p-6 space-y-4">
         <div className="space-y-0.5">
           <h2 className="text-base font-bold text-ps-navy">Similar Photos</h2>
           <p className="text-xs text-ps-muted">
-            Find photographs that look alike, including burst sequences and matching RAW/JPEG files.
+            Group burst sequences and link matching Canon CR2 RAW + JPEG files across folders or drives.
           </p>
         </div>
 
@@ -498,7 +707,7 @@ export default function SettingsScreen({
               disabled={!draftThresholds.enableSimilarityDetection}
               onChange={(checked) => updateThreshold('groupSimilarPhotos', checked)}
               label="Automatically group similar photographs"
-              description="Organize look-alike shots together so you can compare and pick the best frame."
+              description="Organize look-alike shots together so you can pick the sharpest frame."
             />
 
             <SwitchToggle
@@ -506,56 +715,83 @@ export default function SettingsScreen({
               disabled={!draftThresholds.enableSimilarityDetection}
               onChange={(checked) => updateThreshold('detectRawPlusJpegPairs', checked)}
               label="Detect RAW + JPEG pairs"
-              description="Link matching Canon CR2 RAW and JPEG versions of the same photograph."
+              description="Link matching CR2 and JPEG files from the same shot."
             />
           </div>
         </div>
       </section>
 
-      {/* D. Performance */}
-      <section className="ps-card p-6 space-y-4">
+      {/* E. CPU / GPU & Performance */}
+      <section className="ps-card p-6 space-y-5">
         <div className="space-y-0.5">
-          <h2 className="text-base font-bold text-ps-navy">Performance</h2>
+          <h2 className="text-base font-bold text-ps-navy">Processing Mode (CPU / GPU)</h2>
           <p className="text-xs text-ps-muted">
-            Choose how PhotoSelect AI balances speed and power usage during photo scanning.
+            Choose automatic hardware acceleration or run strictly on CPU.
           </p>
         </div>
 
-        <div className="space-y-2.5">
-          {processingModes.map((mode) => {
-            const active = draftProcessingMode === mode.id;
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {computeOptions.map((opt) => {
+            const active = draftGpuPref === opt.id;
             return (
               <button
-                key={mode.id}
+                key={opt.id}
                 type="button"
                 onClick={() => {
                   setSaveNotice(null);
-                  setDraftProcessingMode(mode.id);
+                  setDraftGpuPref(opt.id);
                 }}
-                className={`w-full p-3.5 rounded-xl border text-left flex items-start justify-between gap-3 transition-colors cursor-pointer ${
+                className={`p-3.5 rounded-xl border text-left space-y-1 transition-colors cursor-pointer ${
                   active
                     ? 'border-ps-blue bg-ps-bg-soft'
-                    : 'border-ps-border bg-ps-card hover:bg-ps-bg-soft hover:border-ps-border-strong'
+                    : 'border-ps-border bg-ps-card hover:bg-ps-bg-soft'
                 }`}
               >
-                <div className="space-y-0.5">
-                  <p className="text-sm font-semibold text-ps-navy">{mode.label}</p>
-                  <p className="text-xs text-ps-muted">{mode.description}</p>
-                </div>
-                <span
-                  className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
-                    active ? 'border-ps-blue bg-ps-blue' : 'border-ps-border-strong'
-                  }`}
-                >
-                  {active && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
-                </span>
+                <p className="text-xs font-bold text-ps-navy">{opt.label}</p>
+                <p className="text-[11px] text-ps-muted leading-relaxed">{opt.description}</p>
               </button>
             );
           })}
         </div>
+
+        <div className="border-t border-ps-border pt-4 space-y-2.5">
+          <p className="text-xs font-semibold text-ps-navy">Speed & Power Profile</p>
+          <div className="space-y-2">
+            {processingModes.map((mode) => {
+              const active = draftProcessingMode === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => {
+                    setSaveNotice(null);
+                    setDraftProcessingMode(mode.id);
+                  }}
+                  className={`w-full p-3 rounded-xl border text-left flex items-start justify-between gap-3 transition-colors cursor-pointer ${
+                    active
+                      ? 'border-ps-blue bg-ps-bg-soft'
+                      : 'border-ps-border bg-ps-card hover:bg-ps-bg-soft hover:border-ps-border-strong'
+                  }`}
+                >
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-semibold text-ps-navy">{mode.label}</p>
+                    <p className="text-xs text-ps-muted">{mode.description}</p>
+                  </div>
+                  <span
+                    className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                      active ? 'border-ps-blue bg-ps-blue' : 'border-ps-border-strong'
+                    }`}
+                  >
+                    {active && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </section>
 
-      {/* Advanced (Collapsed by default) */}
+      {/* Advanced Settings (Collapsed by default) */}
       <section className="ps-card overflow-hidden">
         <button
           type="button"
@@ -563,7 +799,7 @@ export default function SettingsScreen({
           aria-expanded={isAdvancedOpen}
           className="w-full px-6 py-4 flex items-center justify-between gap-3 text-left hover:bg-ps-bg-soft transition-colors cursor-pointer"
         >
-          <span className="text-sm font-semibold text-ps-navy">Advanced</span>
+          <span className="text-sm font-semibold text-ps-navy">Advanced Settings</span>
           {isAdvancedOpen ? (
             <ChevronDown size={16} className="text-ps-muted shrink-0" />
           ) : (
@@ -573,7 +809,6 @@ export default function SettingsScreen({
 
         {isAdvancedOpen && (
           <div className="px-6 pb-6 pt-4 border-t border-ps-border space-y-5">
-            {/* Similarity Matching Tolerance */}
             <div
               className={`space-y-2 ${
                 draftThresholds.enableSimilarityDetection ? '' : 'opacity-45 pointer-events-none'
@@ -623,13 +858,12 @@ export default function SettingsScreen({
 
             <div className="border-t border-ps-border" />
 
-            {/* Thumbnail Cache Cleanup */}
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div className="space-y-0.5">
-                <p className="text-sm font-medium text-ps-navy">Thumbnail Cache</p>
+                <p className="text-sm font-medium text-ps-navy">Preview & Thumbnail Cache</p>
                 <p className="text-xs text-ps-muted">
                   {cacheNotice ??
-                    'Clear cached preview images stored on disk if thumbnails look outdated.'}
+                    'Clear cached thumbnails and previews stored in your Working Directory.'}
                 </p>
               </div>
               <button

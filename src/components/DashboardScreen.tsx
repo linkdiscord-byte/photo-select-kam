@@ -1,18 +1,23 @@
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   ChevronRight,
-  Cpu,
   FolderOpen,
   FolderUp,
+  HardDrive,
+  Play,
   Send,
   Settings,
+  X,
 } from 'lucide-react';
 import type { LightroomConfig } from '../types/lightroom';
 import type {
   ImportSourceSelection,
+  PersistedSessionState,
   PhotoItem,
   RecentFolderMeta,
+  WorkspaceStorageInfo,
 } from '../types/photo';
 
 interface DashboardScreenProps {
@@ -21,12 +26,15 @@ interface DashboardScreenProps {
   recentFolders: string[];
   recentFolderMeta?: Record<string, RecentFolderMeta>;
   lightroomConfig: LightroomConfig;
+  storageConfig: WorkspaceStorageInfo | null;
+  savedSession: PersistedSessionState | null;
   onStartImport: () => void;
   onSelectRecentFolder: (folder: string) => void;
   onGoToReview: () => void;
-  onGoToGpuMonitor: () => void;
   onGoToLightroom: () => void;
   onGoToSettings: () => void;
+  onResumeSession: () => void;
+  onDiscardSavedSession: () => void;
 }
 
 function getFolderName(folderPath: string): string {
@@ -58,12 +66,15 @@ export default function DashboardScreen({
   recentFolders,
   recentFolderMeta = {},
   lightroomConfig,
+  storageConfig,
+  savedSession,
   onStartImport,
   onSelectRecentFolder,
   onGoToReview,
-  onGoToGpuMonitor,
   onGoToLightroom,
   onGoToSettings,
+  onResumeSession,
+  onDiscardSavedSession,
 }: DashboardScreenProps) {
   const recommendedCount = photos.filter((p) => p.selectionStatus === 'Recommended').length;
 
@@ -77,19 +88,84 @@ export default function DashboardScreen({
         ? importSelection.inspection.sourceLabel
         : null;
 
+  const activeDriveLabel = importSelection?.inspection.driveRoot ?? null;
+
   const lightroomConfigured = Boolean(
     lightroomConfig.enabled && lightroomConfig.watchedFolder.trim(),
   );
 
+  const appStatusLabel =
+    savedSession && savedSession.status === 'paused_drive_disconnected'
+      ? `Paused (${savedSession.disconnectedDrive ?? 'Drive'} disconnected)`
+      : photos.length > 0
+        ? 'Review ready'
+        : importSelection && importSelection.inspection.totalFiles > 0
+          ? 'Ready to process'
+          : 'Ready for import';
+
   return (
     <div className="max-w-[1120px] mx-auto space-y-6 py-1">
       {/* Dashboard Header */}
-      <header className="space-y-1">
-        <h1 className="text-2xl font-bold tracking-tight text-ps-navy">Dashboard</h1>
-        <p className="text-sm text-ps-muted">
-          Manage your photography sessions and select your best photos.
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-bold tracking-tight text-ps-navy">Dashboard</h1>
+          <p className="text-sm text-ps-muted">
+            Select photographs directly from SD cards, external drives, or any local folder.
+          </p>
+        </div>
+
+        <p className="text-xs text-ps-muted">
+          Status: <span className="font-semibold text-ps-navy">{appStatusLabel}</span>
+          {storageConfig && (
+            <>
+              {' · '}
+              Workspace:{' '}
+              <span className="font-mono text-ps-text" title={storageConfig.effectiveWorkingDir}>
+                {storageConfig.driveLabel}
+              </span>
+            </>
+          )}
         </p>
       </header>
+
+      {/* Interrupted / Resumable Session Banner */}
+      {savedSession && savedSession.remainingPaths.length > 0 && (
+        <section className="rounded-[14px] bg-ps-warn-bg border border-ps-warn-border p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0">
+            <AlertTriangle size={20} className="text-ps-warning shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <h2 className="text-sm font-bold text-ps-navy">
+                Unfinished session found ({savedSession.completedPhotos.length} of{' '}
+                {savedSession.allSourcePaths.length} photos completed)
+              </h2>
+              <p className="text-xs text-ps-warn-text leading-relaxed">
+                {savedSession.status === 'paused_drive_disconnected'
+                  ? `Drive ${savedSession.disconnectedDrive ?? savedSession.sourceDriveRoot ?? ''} was disconnected during analysis. Reconnect the drive and resume without losing progress.`
+                  : 'Resume your saved analysis progress from where it stopped.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onResumeSession}
+              className="px-4 py-2 rounded-xl bg-ps-blue hover:bg-ps-blue-hover text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Play size={13} fill="currentColor" />
+              <span>Resume Session</span>
+            </button>
+            <button
+              type="button"
+              onClick={onDiscardSavedSession}
+              title="Discard saved session"
+              className="p-2 rounded-xl bg-ps-card hover:bg-ps-bg-soft border border-ps-border text-ps-muted hover:text-ps-error transition-colors cursor-pointer"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Primary Action Card */}
       <section className="rounded-[14px] bg-ps-bg-soft border border-ps-blue/35 p-6 md:p-7 shadow-[var(--ps-shadow)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-5">
@@ -100,7 +176,7 @@ export default function DashboardScreen({
           <div className="space-y-1 min-w-0">
             <h2 className="text-lg font-bold text-ps-navy">Start Selecting Photos</h2>
             <p className="text-sm text-ps-muted">
-              Choose a photography folder and let AI help find your best shots.
+              Read directly from SD Card, USB Drive, D:, E:, F:, or any folder without copying files to C:.
             </p>
           </div>
         </div>
@@ -118,7 +194,7 @@ export default function DashboardScreen({
       {/* Two Primary Summary Cards */}
       <section className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="ps-card p-5 space-y-1.5">
-          <p className="text-xs font-semibold text-ps-muted">Active Folder</p>
+          <p className="text-xs font-semibold text-ps-muted">Active Session</p>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tabular-nums text-ps-navy">
               {loadedCount}
@@ -135,7 +211,9 @@ export default function DashboardScreen({
                 : activeFolderName ?? undefined
             }
           >
-            {activeFolderName ?? 'No folder loaded'}
+            {activeFolderName
+              ? `${activeFolderName}${activeDriveLabel ? ` · ${activeDriveLabel}` : ''}`
+              : 'No folder loaded'}
           </p>
         </div>
 
@@ -152,7 +230,7 @@ export default function DashboardScreen({
             <p className="text-2xl font-bold font-mono tabular-nums text-ps-success">
               {recommendedCount}
             </p>
-            <p className="text-xs text-ps-muted">Your best selected shots.</p>
+            <p className="text-xs text-ps-muted">Your best selected shots ready to review.</p>
           </button>
         ) : (
           <div className="ps-card p-5 space-y-1.5">
@@ -240,7 +318,7 @@ export default function DashboardScreen({
               <div className="space-y-1">
                 <h3 className="text-sm font-bold text-ps-navy">Photo Selection Settings</h3>
                 <p className="text-xs text-ps-muted leading-relaxed">
-                  Configure AI photo quality and selection preferences.
+                  Adjust quality standards, recommended percentage, and appearance.
                 </p>
               </div>
             </div>
@@ -252,22 +330,27 @@ export default function DashboardScreen({
 
           <button
             type="button"
-            onClick={onGoToGpuMonitor}
+            onClick={onGoToSettings}
             className="ps-card p-5 flex flex-col justify-between gap-4 text-left hover:border-ps-border-strong hover:bg-ps-bg-soft transition-colors cursor-pointer"
           >
             <div className="space-y-2.5">
               <div className="w-9 h-9 rounded-lg bg-ps-bg-soft border border-ps-border flex items-center justify-center text-ps-blue">
-                <Cpu size={17} />
+                <HardDrive size={17} />
               </div>
               <div className="space-y-1">
-                <h3 className="text-sm font-bold text-ps-navy">Device Performance</h3>
-                <p className="text-xs text-ps-muted leading-relaxed">
-                  View your CPU, GPU, memory and processing hardware.
+                <h3 className="text-sm font-bold text-ps-navy">Working Directory</h3>
+                <p
+                  className="text-xs text-ps-muted leading-relaxed truncate"
+                  title={storageConfig?.effectiveWorkingDir}
+                >
+                  {storageConfig
+                    ? `${storageConfig.isCustom ? 'Custom' : 'Default'} · ${storageConfig.effectiveWorkingDir}`
+                    : 'Configure drive for thumbnails, previews, and cache.'}
                 </p>
               </div>
             </div>
             <span className="text-xs font-semibold text-ps-blue inline-flex items-center gap-1">
-              <span>View Hardware</span>
+              <span>Change Location</span>
               <ChevronRight size={14} />
             </span>
           </button>

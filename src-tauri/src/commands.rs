@@ -11,6 +11,9 @@ use crate::gpu_windows::GpuBatchInput;
 use crate::raw_cr2::{
     decode_cr2, decode_photo, is_cr2_extension, is_supported_photo_extension, DecodeStrategy,
 };
+use crate::storage::{
+    self, PersistedSessionState, ScanSessionResult,
+};
 use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Rgb};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -21,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 const THUMBNAIL_MAX_PX: u32 = 400;
 const PREVIEW_MAX_PX: u32 = 2048;
@@ -70,6 +73,8 @@ pub struct ScanProgressPayload {
     pub current_file: String,
     pub failed_count: usize,
     pub cancelled: bool,
+    pub drive_disconnected: bool,
+    pub disconnected_drive: Option<String>,
     pub photos_per_sec: f64,
     pub active_backend: String,
     pub batch_size: u32,
@@ -92,6 +97,8 @@ pub struct ImportFileSummary {
 pub struct ImportInspectionReport {
     pub source_mode: String,
     pub source_label: String,
+    pub drive_root: Option<String>,
+    pub drive_type: String,
     pub total_files: usize,
     pub cr2_count: usize,
     pub jpeg_count: usize,
@@ -312,9 +319,21 @@ fn build_import_inspection(
         })
         .collect();
 
+    let (drive_root, drive_type) = if let Some(first) = files.first() {
+        let (root, dtype, _, _) = storage::query_path_drive_info(&first.path);
+        (Some(root), dtype)
+    } else if source_mode == "folder" {
+        let (root, dtype, _, _) = storage::query_path_drive_info(Path::new(&source_label));
+        (Some(root), dtype)
+    } else {
+        (None, "fixed".to_string())
+    };
+
     ImportInspectionReport {
         source_mode: source_mode.to_string(),
         source_label,
+        drive_root,
+        drive_type,
         total_files: files.len(),
         cr2_count,
         jpeg_count,
@@ -331,7 +350,7 @@ pub async fn inspect_import_folder(folder_path: String) -> Result<ImportInspecti
     tauri::async_runtime::spawn_blocking(move || {
         let folder = PathBuf::from(&trimmed);
         let files = discover_photos(&folder)?;
-        Ok(build_import_inspection("folder", trimmed, &files))
+        Ok(build_import_inspection("folder", storage::clean_display_path(&folder), &files))
     })
     .await
     .map_err(|e| format!("Failed inspecting import folder: {}", e))?
@@ -493,9 +512,17 @@ fn is_same_stem_raw_jpeg_pair(a: &PhotoItem, b: &PhotoItem) -> bool {
     let pb = Path::new(&b.path);
     let stem_a = pa.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let stem_b = pb.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    !stem_a.is_empty()
-        && stem_a.eq_ignore_ascii_case(stem_b)
-        && pa.parent() == pb.parent()
+    if stem_a.is_empty() || !stem_a.eq_ignore_ascii_case(stem_b) {
+        return false;
+    }
+    if pa.parent() == pb.parent() {
+        return true;
+    }
+    // Support CR2 + JPEG located in different folders/drives (e.g. dual card slots)
+    match (&a.dhash, &b.dhash) {
+        (Some(h1), Some(h2)) => hamming_distance_hex(h1, h2).is_some_and(|dist| dist <= 16),
+        _ => false,
+    }
 }
 
 fn assign_duplicate_groups_with_options(
@@ -667,6 +694,26 @@ fn build_profile_report(
     }
 }
 
+pub struct SessionContext<'a> {
+    pub sessions_dir: &'a Path,
+    pub session_id: String,
+    pub source_mode: String,
+    pub source_folder: Option<PathBuf>,
+    pub source_drive_root: Option<String>,
+    pub source_drive_type: String,
+    pub all_source_paths: Vec<String>,
+    pub precompleted_photos: Vec<PhotoItem>,
+}
+
+pub struct ScanExecutionSummary {
+    pub status: String,
+    pub total_files: usize,
+    pub processed_files: usize,
+    pub remaining_files: usize,
+    pub disconnected_drive: Option<String>,
+    pub session_id: String,
+}
+
 pub fn scan_folder_core_profiled<F>(
     folder_path: &Path,
     thumb_cache_dir: &Path,
@@ -680,32 +727,47 @@ where
     F: FnMut(ScanProgressPayload) + Send,
 {
     let files = discover_photos(folder_path)?;
-    scan_discovered_files_core_profiled(
+    let (items, report, _) = scan_discovered_files_resumable(
         files,
         thumb_cache_dir,
         thresholds,
         cancelled,
         gpu_state,
         worker_override,
+        None,
         on_progress,
-    )
+    )?;
+    Ok((items, report))
 }
 
-fn scan_discovered_files_core_profiled<F>(
+fn scan_discovered_files_resumable<F>(
     files: Vec<DiscoveredFile>,
     thumb_cache_dir: &Path,
     thresholds: &QualityThresholds,
     cancelled: &Arc<AtomicBool>,
     gpu_state: Option<&GpuEngineState>,
     worker_override: Option<usize>,
+    mut session_ctx: Option<SessionContext<'_>>,
     mut on_progress: F,
-) -> Result<(Vec<PhotoItem>, PipelineProfileReport), String>
+) -> Result<(Vec<PhotoItem>, PipelineProfileReport, ScanExecutionSummary), String>
 where
     F: FnMut(ScanProgressPayload) + Send,
 {
     let t_scan_start = Instant::now();
     cancelled.store(false, Ordering::SeqCst);
-    let total = files.len();
+
+    let precompleted_count = session_ctx
+        .as_ref()
+        .map(|s| s.precompleted_photos.len())
+        .unwrap_or(0);
+    let overall_total = session_ctx
+        .as_ref()
+        .map(|s| s.all_source_paths.len().max(precompleted_count + files.len()))
+        .unwrap_or(files.len());
+    let session_id = session_ctx
+        .as_ref()
+        .map(|s| s.session_id.clone())
+        .unwrap_or_else(|| format!("sess-{}", storage::now_unix_secs()));
 
     let (initial_backend, initial_backend_name, initial_profile, gpu_verified, resolved_workers) =
         if let Some(gpu) = gpu_state {
@@ -731,13 +793,30 @@ where
         };
 
     let cr2_count = files.iter().filter(|f| f.is_raw).count();
-    let standard_count = total.saturating_sub(cr2_count);
+    let standard_count = files.len().saturating_sub(cr2_count);
 
-    if total == 0 {
+    if files.is_empty() {
+        let mut results = session_ctx
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.precompleted_photos))
+            .unwrap_or_default();
+
+        if thresholds.enable_similarity_detection && thresholds.group_similar_photos && !results.is_empty() {
+            assign_duplicate_groups_with_options(
+                &mut results,
+                thresholds.similarity_threshold.clamp(1, 24),
+                thresholds.detect_raw_plus_jpeg_pairs,
+            );
+        }
+
+        if let Some(ctx) = session_ctx.as_ref() {
+            storage::clear_session_state(ctx.sessions_dir);
+        }
+
         let empty_report = build_profile_report(
-            0,
-            0,
-            0,
+            results.len(),
+            cr2_count,
+            standard_count,
             0,
             0.0,
             &initial_backend_name,
@@ -750,22 +829,32 @@ where
             PipelineStageTimings::default(),
         );
         on_progress(ScanProgressPayload {
-            processed: 0,
-            total: 0,
+            processed: overall_total,
+            total: overall_total,
             current_file: String::new(),
             failed_count: 0,
             cancelled: false,
+            drive_disconnected: false,
+            disconnected_drive: None,
             photos_per_sec: 0.0,
             active_backend: initial_backend_name,
             batch_size: initial_profile.batch_size,
             cr2_decode_ms: 0.0,
             gpu_inference_ms: 0.0,
         });
-        return Ok((Vec::new(), empty_report));
+        let summary = ScanExecutionSummary {
+            status: "completed".into(),
+            total_files: overall_total,
+            processed_files: results.len(),
+            remaining_files: 0,
+            disconnected_drive: None,
+            session_id,
+        };
+        return Ok((results, empty_report, summary));
     }
 
     fs::create_dir_all(thumb_cache_dir)
-        .map_err(|e| format!("Failed to initialize thumbnail cache: {}", e))?;
+        .map_err(|e| format!("Gagal membuat folder thumbnail kerja: {}", e))?;
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(resolved_workers)
@@ -780,11 +869,16 @@ where
         16usize
     };
 
-    let processed_count = AtomicUsize::new(0);
+    let processed_count = AtomicUsize::new(precompleted_count);
     let failed_count = AtomicUsize::new(0);
     let buffer_pool: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::with_capacity(chunk_size));
 
-    let mut results = Vec::with_capacity(total);
+    let mut results = session_ctx
+        .as_mut()
+        .map(|s| std::mem::take(&mut s.precompleted_photos))
+        .unwrap_or_default();
+    results.reserve(files.len());
+
     let mut stages = PipelineStageTimings::default();
     let mut gpu_batches_executed = 0usize;
     let mut gpu_photos_processed = 0usize;
@@ -792,15 +886,26 @@ where
     let mut active_batch_size = initial_profile.batch_size.max(1);
     let mut active_backend_label = initial_backend_name.clone();
 
-    for chunk in files.chunks(chunk_size) {
+    let mut was_cancelled = false;
+    let mut drive_disconnected_flag = false;
+    let mut disconnected_drive_label: Option<String> = None;
+    let mut remaining_from_index = files.len();
+
+    for (chunk_idx, chunk) in files.chunks(chunk_size).enumerate() {
+        let start_file_idx = chunk_idx * chunk_size;
+
         if cancelled.load(Ordering::SeqCst) {
+            was_cancelled = true;
+            remaining_from_index = start_file_idx;
             let t_ui = Instant::now();
             on_progress(ScanProgressPayload {
                 processed: processed_count.load(Ordering::SeqCst),
-                total,
+                total: overall_total,
                 current_file: "Cancelled".into(),
                 failed_count: failed_count.load(Ordering::SeqCst),
                 cancelled: true,
+                drive_disconnected: false,
+                disconnected_drive: None,
                 photos_per_sec: 0.0,
                 active_backend: active_backend_label.clone(),
                 batch_size: active_batch_size,
@@ -808,6 +913,19 @@ where
                 gpu_inference_ms: round_2(stages.gpu_inference_ms),
             });
             stages.ui_update_ms += t_ui.elapsed().as_secs_f64() * 1000.0;
+            break;
+        }
+
+        // Check whether source drive/folder is still accessible before starting chunk
+        let sample_paths: Vec<PathBuf> = chunk.iter().take(3).map(|f| f.path.clone()).collect();
+        let src_folder_ref = session_ctx.as_ref().and_then(|c| c.source_folder.as_deref());
+        if !storage::is_source_accessible(src_folder_ref, &sample_paths) {
+            drive_disconnected_flag = true;
+            disconnected_drive_label = session_ctx
+                .as_ref()
+                .and_then(|c| c.source_drive_root.clone())
+                .or_else(|| sample_paths.first().and_then(|p| storage::extract_drive_root(p)));
+            remaining_from_index = start_file_idx;
             break;
         }
 
@@ -835,6 +953,7 @@ where
         });
 
         let mut ready_frames: Vec<PreparedFileStage> = Vec::with_capacity(decoded_chunk.len());
+        let mut chunk_failed_items: Vec<PhotoItem> = Vec::new();
         let mut last_name = String::new();
 
         for outcome in decoded_chunk {
@@ -856,14 +975,30 @@ where
                     stages.cr2_decode_ms += cr2_decode_ms;
                     stages.jpeg_decode_ms += jpeg_decode_ms;
                     last_name = item.file_name.clone();
-                    results.push(item);
+                    chunk_failed_items.push(item);
                 }
             }
         }
 
+        // If failures happened in this chunk, verify if the source drive unplugged mid-chunk
+        let disconnected_mid_chunk = !chunk_failed_items.is_empty()
+            && !storage::is_source_accessible(src_folder_ref, &sample_paths);
+
+        if disconnected_mid_chunk {
+            // Rewind failed count from this interrupted chunk so those files can be resumed when reconnected
+            failed_count.fetch_sub(chunk_failed_items.len(), Ordering::SeqCst);
+            processed_count.fetch_sub(chunk_failed_items.len(), Ordering::SeqCst);
+            drive_disconnected_flag = true;
+            disconnected_drive_label = session_ctx
+                .as_ref()
+                .and_then(|c| c.source_drive_root.clone())
+                .or_else(|| sample_paths.first().and_then(|p| storage::extract_drive_root(p)));
+        } else {
+            results.extend(chunk_failed_items);
+        }
+
         // Stage 2: Batched GPU Inference (with automatic OOM step-down & CPU fallback)
         if !ready_frames.is_empty() {
-            // Re-read current batch size / backend in case previous batch stepped down
             if let Some(gpu) = gpu_state {
                 let (bk, bk_name, prof, verified, _) = gpu.active_runtime_config();
                 active_backend_label = bk_name;
@@ -963,7 +1098,6 @@ where
                 offset = end;
             }
 
-            // Return tensor buffers to reusable memory pool
             if let Ok(mut pool_guard) = buffer_pool.lock() {
                 for mut stage_item in ready_frames {
                     if pool_guard.len() < 32 {
@@ -974,21 +1108,54 @@ where
             }
         }
 
+        if drive_disconnected_flag {
+            // Recompute remaining paths conservatively: any path not yet present in `results`
+            remaining_from_index = start_file_idx;
+            break;
+        }
+
         let processed_so_far = processed_count.load(Ordering::SeqCst);
+        let newly_processed = processed_so_far.saturating_sub(precompleted_count);
         let elapsed_s = t_scan_start.elapsed().as_secs_f64();
         let photos_per_sec = if elapsed_s > 0.0 {
-            round_2(processed_so_far as f64 / elapsed_s)
+            round_2(newly_processed as f64 / elapsed_s)
         } else {
             0.0
         };
 
+        // Persist incremental session state into configured working directory
+        if let Some(ctx) = session_ctx.as_ref() {
+            let next_start = (start_file_idx + chunk.len()).min(files.len());
+            let rem_paths: Vec<String> = files[next_start..]
+                .iter()
+                .map(|f| f.path.to_string_lossy().into_owned())
+                .collect();
+            let snapshot = PersistedSessionState {
+                session_id: session_id.clone(),
+                source_mode: ctx.source_mode.clone(),
+                source_folder: ctx.source_folder.as_ref().map(|p| storage::clean_display_path(p)),
+                source_drive_root: ctx.source_drive_root.clone(),
+                source_drive_type: ctx.source_drive_type.clone(),
+                all_source_paths: ctx.all_source_paths.clone(),
+                completed_photos: results.clone(),
+                remaining_paths: rem_paths,
+                status: "in_progress".into(),
+                disconnected_drive: None,
+                thresholds: thresholds.clone(),
+                updated_at_secs: storage::now_unix_secs(),
+            };
+            let _ = storage::save_session_state(ctx.sessions_dir, &snapshot);
+        }
+
         let t_ui = Instant::now();
         on_progress(ScanProgressPayload {
             processed: processed_so_far,
-            total,
+            total: overall_total,
             current_file: last_name,
             failed_count: failed_count.load(Ordering::SeqCst),
             cancelled: cancelled.load(Ordering::SeqCst),
+            drive_disconnected: false,
+            disconnected_drive: None,
             photos_per_sec,
             active_backend: active_backend_label.clone(),
             batch_size: active_batch_size,
@@ -998,9 +1165,38 @@ where
         stages.ui_update_ms += t_ui.elapsed().as_secs_f64() * 1000.0;
     }
 
+    // Collect exact remaining paths if halted early (disconnect or cancel)
+    let remaining_paths: Vec<String> = if drive_disconnected_flag || was_cancelled {
+        let completed_set: HashSet<String> = results.iter().map(|r| r.path.clone()).collect();
+        files[remaining_from_index.min(files.len())..]
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .filter(|p| !completed_set.contains(p))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if drive_disconnected_flag {
+        on_progress(ScanProgressPayload {
+            processed: results.len(),
+            total: overall_total,
+            current_file: String::new(),
+            failed_count: failed_count.load(Ordering::SeqCst),
+            cancelled: false,
+            drive_disconnected: true,
+            disconnected_drive: disconnected_drive_label.clone(),
+            photos_per_sec: 0.0,
+            active_backend: active_backend_label.clone(),
+            batch_size: active_batch_size,
+            cr2_decode_ms: round_2(stages.cr2_decode_ms),
+            gpu_inference_ms: round_2(stages.gpu_inference_ms),
+        });
+    }
+
     // Stage 3: Similarity detection (dHash clustering & RAW+JPEG pairing)
     let t_sim = Instant::now();
-    if thresholds.enable_similarity_detection && thresholds.group_similar_photos {
+    if thresholds.enable_similarity_detection && thresholds.group_similar_photos && !results.is_empty() {
         assign_duplicate_groups_with_options(
             &mut results,
             thresholds.similarity_threshold.clamp(1, 24),
@@ -1009,11 +1205,41 @@ where
     }
     stages.similarity_detection_ms += t_sim.elapsed().as_secs_f64() * 1000.0;
 
+    let final_status = if drive_disconnected_flag {
+        "paused_drive_disconnected"
+    } else if was_cancelled {
+        "cancelled"
+    } else {
+        "completed"
+    };
+
+    if let Some(ctx) = session_ctx.as_ref() {
+        if final_status == "completed" {
+            storage::clear_session_state(ctx.sessions_dir);
+        } else {
+            let saved = PersistedSessionState {
+                session_id: session_id.clone(),
+                source_mode: ctx.source_mode.clone(),
+                source_folder: ctx.source_folder.as_ref().map(|p| storage::clean_display_path(p)),
+                source_drive_root: ctx.source_drive_root.clone(),
+                source_drive_type: ctx.source_drive_type.clone(),
+                all_source_paths: ctx.all_source_paths.clone(),
+                completed_photos: results.clone(),
+                remaining_paths: remaining_paths.clone(),
+                status: final_status.into(),
+                disconnected_drive: disconnected_drive_label.clone(),
+                thresholds: thresholds.clone(),
+                updated_at_secs: storage::now_unix_secs(),
+            };
+            let _ = storage::save_session_state(ctx.sessions_dir, &saved);
+        }
+    }
+
     let total_wall_ms = t_scan_start.elapsed().as_secs_f64() * 1000.0;
     let final_failed = failed_count.load(Ordering::SeqCst);
 
     let report = build_profile_report(
-        total,
+        results.len(),
         cr2_count,
         standard_count,
         final_failed,
@@ -1032,7 +1258,16 @@ where
         gpu.record_pipeline_profile(report.clone());
     }
 
-    Ok((results, report))
+    let summary = ScanExecutionSummary {
+        status: final_status.into(),
+        total_files: overall_total,
+        processed_files: results.len(),
+        remaining_files: remaining_paths.len(),
+        disconnected_drive: disconnected_drive_label,
+        session_id,
+    };
+
+    Ok((results, report, summary))
 }
 
 #[allow(dead_code)]
@@ -1087,27 +1322,41 @@ pub async fn scan_and_analyze_folder(
     gpu_state: State<'_, GpuEngineState>,
     folder_path: String,
     thresholds: Option<QualityThresholds>,
-) -> Result<Vec<PhotoItem>, String> {
-    let cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("Failed to resolve app cache directory: {}", e))?
-        .join("thumbnails");
-
+) -> Result<ScanSessionResult, String> {
+    let workspace = storage::resolve_workspace_dirs(&app)?;
     let cancelled = state.cancelled.clone();
     let gpu = gpu_state.inner().clone();
     let cfg = thresholds.unwrap_or_default();
-    let folder = PathBuf::from(folder_path);
+    let folder = PathBuf::from(&folder_path);
 
     let app_clone = app.clone();
-    let (items, profile_report) = tauri::async_runtime::spawn_blocking(move || {
-        scan_folder_core_profiled(
-            &folder,
-            &cache_dir,
+    let (items, profile_report, summary) = tauri::async_runtime::spawn_blocking(move || {
+        let files = discover_photos(&folder)?;
+        let all_source_paths: Vec<String> = files
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect();
+        let (drive_root, drive_type, _, _) = storage::query_path_drive_info(&folder);
+        let session_id = format!("sess-{}", storage::now_unix_secs());
+        let ctx = SessionContext {
+            sessions_dir: &workspace.sessions_dir,
+            session_id,
+            source_mode: "folder".into(),
+            source_folder: Some(folder.clone()),
+            source_drive_root: Some(drive_root),
+            source_drive_type: drive_type,
+            all_source_paths,
+            precompleted_photos: Vec::new(),
+        };
+
+        scan_discovered_files_resumable(
+            files,
+            &workspace.thumbnails_dir,
             &cfg,
             &cancelled,
             Some(&gpu),
             None,
+            Some(ctx),
             |progress| {
                 let _ = app_clone.emit("scan-progress", progress);
             },
@@ -1117,7 +1366,16 @@ pub async fn scan_and_analyze_folder(
     .map_err(|e| format!("Background scan worker failed: {}", e))??;
 
     let _ = app.emit("pipeline-profile-update", &profile_report);
-    Ok(items)
+    Ok(ScanSessionResult {
+        photos: items,
+        status: summary.status,
+        total_files: summary.total_files,
+        processed_files: summary.processed_files,
+        remaining_files: summary.remaining_files,
+        disconnected_drive: summary.disconnected_drive,
+        session_id: summary.session_id,
+        can_resume: summary.remaining_files > 0,
+    })
 }
 
 #[tauri::command]
@@ -1127,27 +1385,45 @@ pub async fn scan_selected_files(
     gpu_state: State<'_, GpuEngineState>,
     file_paths: Vec<String>,
     thresholds: Option<QualityThresholds>,
-) -> Result<Vec<PhotoItem>, String> {
-    let cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("Failed to resolve app cache directory: {}", e))?
-        .join("thumbnails");
-
+) -> Result<ScanSessionResult, String> {
+    let workspace = storage::resolve_workspace_dirs(&app)?;
     let cancelled = state.cancelled.clone();
     let gpu = gpu_state.inner().clone();
     let cfg = thresholds.unwrap_or_default();
 
     let app_clone = app.clone();
-    let (items, profile_report) = tauri::async_runtime::spawn_blocking(move || {
+    let (items, profile_report, summary) = tauri::async_runtime::spawn_blocking(move || {
         let files = discover_selected_files(&file_paths)?;
-        scan_discovered_files_core_profiled(
+        let all_source_paths: Vec<String> = files
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect();
+        let (drive_root, drive_type) = if let Some(first) = files.first() {
+            let (r, t, _, _) = storage::query_path_drive_info(&first.path);
+            (Some(r), t)
+        } else {
+            (None, "fixed".into())
+        };
+        let session_id = format!("sess-{}", storage::now_unix_secs());
+        let ctx = SessionContext {
+            sessions_dir: &workspace.sessions_dir,
+            session_id,
+            source_mode: "files".into(),
+            source_folder: None,
+            source_drive_root: drive_root,
+            source_drive_type: drive_type,
+            all_source_paths,
+            precompleted_photos: Vec::new(),
+        };
+
+        scan_discovered_files_resumable(
             files,
-            &cache_dir,
+            &workspace.thumbnails_dir,
             &cfg,
             &cancelled,
             Some(&gpu),
             None,
+            Some(ctx),
             |progress| {
                 let _ = app_clone.emit("scan-progress", progress);
             },
@@ -1157,7 +1433,87 @@ pub async fn scan_selected_files(
     .map_err(|e| format!("Background file scan worker failed: {}", e))??;
 
     let _ = app.emit("pipeline-profile-update", &profile_report);
-    Ok(items)
+    Ok(ScanSessionResult {
+        photos: items,
+        status: summary.status,
+        total_files: summary.total_files,
+        processed_files: summary.processed_files,
+        remaining_files: summary.remaining_files,
+        disconnected_drive: summary.disconnected_drive,
+        session_id: summary.session_id,
+        can_resume: summary.remaining_files > 0,
+    })
+}
+
+#[tauri::command]
+pub async fn resume_scan_session(
+    app: AppHandle,
+    state: State<'_, ScanState>,
+    gpu_state: State<'_, GpuEngineState>,
+    thresholds: Option<QualityThresholds>,
+) -> Result<ScanSessionResult, String> {
+    let workspace = storage::resolve_workspace_dirs(&app)?;
+    let cancelled = state.cancelled.clone();
+    let gpu = gpu_state.inner().clone();
+
+    let app_clone = app.clone();
+    let (items, profile_report, summary) = tauri::async_runtime::spawn_blocking(move || {
+        let saved = storage::load_session_state(&workspace.sessions_dir)
+            .ok_or_else(|| "Tidak ada sesi pemrosesan tersimpan untuk dilanjutkan.".to_string())?;
+
+        let sample_paths: Vec<PathBuf> = saved.remaining_paths.iter().take(3).map(PathBuf::from).collect();
+        let src_folder = saved.source_folder.as_ref().map(PathBuf::from);
+        if !storage::is_source_accessible(src_folder.as_deref(), &sample_paths) {
+            let drive = saved
+                .source_drive_root
+                .clone()
+                .unwrap_or_else(|| "Drive sumber".into());
+            return Err(format!(
+                "Drive sumber ({}) belum terhubung. Sambungkan kembali SD Card / USB lalu coba lagi.",
+                drive
+            ));
+        }
+
+        let remaining_files = discover_selected_files(&saved.remaining_paths)?;
+        let cfg = thresholds.unwrap_or(saved.thresholds);
+        let ctx = SessionContext {
+            sessions_dir: &workspace.sessions_dir,
+            session_id: saved.session_id,
+            source_mode: saved.source_mode,
+            source_folder: src_folder,
+            source_drive_root: saved.source_drive_root,
+            source_drive_type: saved.source_drive_type,
+            all_source_paths: saved.all_source_paths,
+            precompleted_photos: saved.completed_photos,
+        };
+
+        scan_discovered_files_resumable(
+            remaining_files,
+            &workspace.thumbnails_dir,
+            &cfg,
+            &cancelled,
+            Some(&gpu),
+            None,
+            Some(ctx),
+            |progress| {
+                let _ = app_clone.emit("scan-progress", progress);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Gagal melanjutkan sesi pemrosesan: {}", e))??;
+
+    let _ = app.emit("pipeline-profile-update", &profile_report);
+    Ok(ScanSessionResult {
+        photos: items,
+        status: summary.status,
+        total_files: summary.total_files,
+        processed_files: summary.processed_files,
+        remaining_files: summary.remaining_files,
+        disconnected_drive: summary.disconnected_drive,
+        session_id: summary.session_id,
+        can_resume: summary.remaining_files > 0,
+    })
 }
 
 #[tauri::command]
@@ -1167,7 +1523,8 @@ pub async fn get_photos(
     gpu_state: State<'_, GpuEngineState>,
     folder_path: String,
 ) -> Result<Vec<PhotoItem>, String> {
-    scan_and_analyze_folder(app, state, gpu_state, folder_path, None).await
+    let res = scan_and_analyze_folder(app, state, gpu_state, folder_path, None).await?;
+    Ok(res.photos)
 }
 
 #[tauri::command]
@@ -1294,6 +1651,7 @@ fn prepare_benchmark_dataset(
 
 #[tauri::command]
 pub async fn run_pipeline_benchmark(
+    app: AppHandle,
     gpu_state: State<'_, GpuEngineState>,
     source_folder: Option<String>,
     counts: Option<Vec<usize>>,
@@ -1304,6 +1662,9 @@ pub async fn run_pipeline_benchmark(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let temp_root = storage::resolve_workspace_dirs(&app)
+        .map(|w| w.temp_dir)
+        .unwrap_or_else(|_| std::env::temp_dir());
 
     tauri::async_runtime::spawn_blocking(move || {
         let workers = gpu.resolve_effective_workers();
@@ -1316,7 +1677,7 @@ pub async fn run_pipeline_benchmark(
 
         for count in batch_counts {
             let safe_count = count.clamp(1, 500);
-            let run_root = std::env::temp_dir().join(format!(
+            let run_root = temp_root.join(format!(
                 "photoselect_bench_{}_{}",
                 pid, safe_count
             ));
@@ -1413,7 +1774,7 @@ pub async fn get_photo_preview(
 ) -> Result<String, String> {
     let src_path = PathBuf::from(&path);
     if !src_path.is_file() {
-        return Err("Photo file no longer exists on disk".into());
+        return Err("File foto tidak ditemukan atau drive sumber telah dilepas.".into());
     }
 
     let ext = src_path
@@ -1427,17 +1788,12 @@ pub async fn get_photo_preview(
         return Ok(path);
     }
 
-    let preview_cache_dir = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("Failed to resolve app cache directory: {}", e))?
-        .join("previews");
-
+    let preview_cache_dir = storage::resolve_workspace_dirs(&app)?.previews_dir;
     let use_full_raw = full_raw.unwrap_or(false);
 
     tauri::async_runtime::spawn_blocking(move || {
         let meta = fs::metadata(&src_path)
-            .map_err(|e| format!("Cannot read photo metadata: {}", e))?;
+            .map_err(|e| format!("Gagal membaca metadata foto: {}", e))?;
         let modified_secs = meta
             .modified()
             .ok()
@@ -1474,18 +1830,22 @@ pub async fn get_photo_preview(
 
 #[tauri::command]
 pub fn clear_thumbnail_cache(app: AppHandle) -> Result<u64, String> {
-    let base_cache = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("Failed to resolve app cache directory: {}", e))?;
+    let workspace = storage::resolve_workspace_dirs(&app)?;
 
     let mut removed = 0u64;
-    for sub in ["thumbnails", "previews"] {
-        let dir = base_cache.join(sub);
+    for dir in [
+        workspace.thumbnails_dir,
+        workspace.previews_dir,
+        workspace.cache_dir,
+        workspace.temp_dir,
+    ] {
         if dir.is_dir() {
             if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.filter_map(|e| e.ok()) {
-                    if entry.path().is_file() && fs::remove_file(entry.path()).is_ok() {
+                    let p = entry.path();
+                    if p.is_file() && fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    } else if p.is_dir() && fs::remove_dir_all(&p).is_ok() {
                         removed += 1;
                     }
                 }

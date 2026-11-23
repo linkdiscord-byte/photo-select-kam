@@ -11,9 +11,11 @@ import {
   ExternalLink,
   FolderOpen,
   FolderOutput,
+  HardDrive,
   Loader2,
   Send,
   Settings,
+  ShieldCheck,
   X,
   XCircle,
 } from 'lucide-react';
@@ -24,12 +26,13 @@ import type {
   LightroomTransferProgress,
   LightroomTransferReport,
 } from '../types/lightroom';
-import type { PhotoItem } from '../types/photo';
+import type { FolderStorageInfo, PhotoItem, StorageDriveInfo } from '../types/photo';
 
 interface ExportScreenProps {
   runningInTauri: boolean;
   allPhotos: PhotoItem[];
   selectedPhotos: PhotoItem[];
+  storageDrives: StorageDriveInfo[];
   lightroomConfig: LightroomConfig;
   lightroomConnection: LightroomConnectionReport | null;
   isTransferringLightroom: boolean;
@@ -136,6 +139,7 @@ export default function ExportScreen({
   runningInTauri,
   allPhotos,
   selectedPhotos,
+  storageDrives,
   lightroomConfig,
   lightroomConnection,
   isTransferringLightroom,
@@ -148,8 +152,8 @@ export default function ExportScreen({
   onDismissLightroomError,
   onBackToReview,
 }: ExportScreenProps) {
-  // Folder export state
   const [exportFolder, setExportFolder] = useState<string>('');
+  const [destStorageInfo, setDestStorageInfo] = useState<FolderStorageInfo | null>(null);
   const [exportTargetGroup, setExportTargetGroup] = useState<'selected' | 'recommended'>(
     selectedPhotos.length > 0 ? 'selected' : 'recommended',
   );
@@ -163,7 +167,6 @@ export default function ExportScreen({
   );
   const [folderExportError, setFolderExportError] = useState<string | null>(null);
 
-  // Lightroom config state
   const [lrDraft, setLrDraft] = useState<LightroomConfig>(lightroomConfig);
   const [lrTestReport, setLrTestReport] = useState<LightroomConnectionReport | null>(
     lightroomConnection,
@@ -201,6 +204,28 @@ export default function ExportScreen({
     };
   }, [runningInTauri]);
 
+  useEffect(() => {
+    const trimmed = exportFolder.trim();
+    if (!runningInTauri || !trimmed) {
+      setDestStorageInfo(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      invoke<FolderStorageInfo>('get_folder_storage_info', { folderPath: trimmed })
+        .then((info) => {
+          if (!cancelled) setDestStorageInfo(info);
+        })
+        .catch(() => {
+          if (!cancelled) setDestStorageInfo(null);
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [runningInTauri, exportFolder]);
+
   const recommendedPhotos = useMemo(
     () => allPhotos.filter((p) => p.selectionStatus === 'Recommended'),
     [allPhotos],
@@ -208,6 +233,11 @@ export default function ExportScreen({
 
   const activeExportBatch =
     exportTargetGroup === 'selected' ? selectedPhotos : recommendedPhotos;
+
+  const activeBatchBytes = useMemo(
+    () => activeExportBatch.reduce((acc, p) => acc + p.fileSize, 0),
+    [activeExportBatch],
+  );
 
   const cr2SelectedCount = useMemo(
     () => selectedPhotos.filter((p) => p.isRaw).length,
@@ -219,7 +249,14 @@ export default function ExportScreen({
     [selectedPhotos],
   );
 
-  const handleBrowseExportFolder = async () => {
+  const insufficientSpace = Boolean(
+    destStorageInfo &&
+      destStorageInfo.freeBytes !== null &&
+      activeBatchBytes > 0 &&
+      destStorageInfo.freeBytes < activeBatchBytes,
+  );
+
+  const handleBrowseExportFolder = async (defaultPath?: string) => {
     setFolderExportError(null);
     if (!runningInTauri) {
       setFolderExportError('Pemilihan folder memerlukan aplikasi desktop PhotoSelect AI.');
@@ -228,7 +265,10 @@ export default function ExportScreen({
     const chosen = await open({
       directory: true,
       multiple: false,
-      title: 'Pilih Folder Tujuan Simpan Foto',
+      defaultPath,
+      title: defaultPath
+        ? `Pilih Folder Tujuan di ${defaultPath}`
+        : 'Pilih Folder Tujuan Simpan Foto',
     });
     if (typeof chosen === 'string' && chosen.trim()) {
       setExportFolder(chosen);
@@ -248,6 +288,10 @@ export default function ExportScreen({
     }
     if (activeExportBatch.length === 0) {
       setFolderExportError('Belum ada foto dalam pilihan yang akan disimpan.');
+      return;
+    }
+    if (insufficientSpace) {
+      setFolderExportError('Ruang penyimpanan di drive tujuan tidak mencukupi untuk menyalin batch foto ini.');
       return;
     }
 
@@ -392,7 +436,7 @@ export default function ExportScreen({
         <div className="space-y-1">
           <h1 className="text-2xl font-bold tracking-tight text-ps-navy">Export Foto</h1>
           <p className="text-sm text-ps-muted">
-            Simpan foto pilihanmu ke folder komputer atau kirim langsung ke Adobe Lightroom Classic.
+            Simpan file asli ke drive mana pun (D:, E:, F:, SSD eksternal) atau kirim ke Adobe Lightroom Classic.
           </p>
         </div>
 
@@ -437,18 +481,18 @@ export default function ExportScreen({
         </div>
       </section>
 
-      {/* Dua Bagian Utama: 1. Simpan Foto ke Folder & 2. Kirim ke Lightroom Classic */}
+      {/* Dua Bagian Utama: 1. Export File Asli & 2. Kirim ke Lightroom Classic */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Bagian 1: Simpan Foto ke Folder */}
+        {/* Bagian 1: Export File Asli ke Drive/Folder Bebas */}
         <section className="lg:col-span-5 ps-card p-6 space-y-5">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-ps-bg-soft border border-ps-border text-ps-blue flex items-center justify-center shrink-0">
               <FolderOutput size={18} />
             </div>
             <div className="space-y-0.5">
-              <h2 className="text-base font-bold text-ps-navy">Simpan Foto ke Folder</h2>
+              <h2 className="text-base font-bold text-ps-navy">Export Originals</h2>
               <p className="text-xs text-ps-muted leading-relaxed">
-                Simpan foto pilihanmu ke folder lain tanpa mengubah file aslinya.
+                Salin file asli utuh beserta metadata ke drive pilihanmu dengan verifikasi integritas.
               </p>
             </div>
           </div>
@@ -467,7 +511,7 @@ export default function ExportScreen({
                       : 'bg-ps-bg-soft text-ps-text border-ps-border hover:bg-ps-bg'
                   }`}
                 >
-                  Foto Dipilih ({selectedPhotos.length})
+                  Selected Photos ({selectedPhotos.length})
                 </button>
                 <button
                   type="button"
@@ -478,15 +522,15 @@ export default function ExportScreen({
                       : 'bg-ps-bg-soft text-ps-text border-ps-border hover:bg-ps-bg'
                   }`}
                 >
-                  Semua Foto Direkomendasikan ({recommendedPhotos.length})
+                  Recommended ({recommendedPhotos.length})
                 </button>
               </div>
             </div>
 
-            {/* 2. Folder Tujuan */}
-            <div className="space-y-1.5">
+            {/* 2. Folder Tujuan + Drive Quick Picker */}
+            <div className="space-y-2">
               <label htmlFor="export-folder-input" className="block text-xs font-semibold text-ps-navy">
-                Folder Tujuan
+                Folder Tujuan (Bebas Drive)
               </label>
               <div className="flex gap-2">
                 <input
@@ -494,18 +538,59 @@ export default function ExportScreen({
                   type="text"
                   value={exportFolder}
                   onChange={(e) => setExportFolder(e.target.value)}
-                  placeholder="Pilih folder penyimpanan..."
+                  placeholder="Contoh: D:\Client\Selected..."
                   className="flex-1 min-w-0 bg-ps-bg-soft border border-ps-border rounded-xl px-3 py-2 text-ps-navy text-xs focus:outline-none focus:border-ps-blue"
                 />
                 <button
                   type="button"
-                  onClick={handleBrowseExportFolder}
+                  onClick={() => handleBrowseExportFolder()}
                   className="px-3.5 py-2 rounded-xl bg-ps-bg-soft hover:bg-ps-bg border border-ps-border text-ps-navy text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <FolderOpen size={14} className="text-ps-blue" />
                   <span>Pilih Folder</span>
                 </button>
               </div>
+
+              {storageDrives.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <span className="text-[11px] text-ps-muted">Drive cepat:</span>
+                  {storageDrives.map((drive) => (
+                    <button
+                      key={drive.driveLetter}
+                      type="button"
+                      onClick={() => handleBrowseExportFolder(drive.driveLetter)}
+                      className="px-2 py-1 rounded-lg bg-ps-bg-soft hover:bg-ps-bg border border-ps-border text-[11px] font-medium text-ps-navy inline-flex items-center gap-1 transition-colors cursor-pointer"
+                    >
+                      <HardDrive size={11} className="text-ps-blue" />
+                      <span>{drive.driveLetter.replace(/[\\]+$/, '')}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {destStorageInfo && (
+                <p
+                  className={`text-[11px] tabular-nums flex items-center gap-1.5 ${
+                    !destStorageInfo.exists || !destStorageInfo.writable || insufficientSpace
+                      ? 'text-ps-error'
+                      : 'text-ps-muted'
+                  }`}
+                >
+                  <ShieldCheck size={12} className="shrink-0" />
+                  <span>
+                    Drive {destStorageInfo.driveRoot}
+                    {destStorageInfo.freeBytes !== null &&
+                      ` · Tersedia ${formatTotalSize(destStorageInfo.freeBytes)}`}
+                    {!destStorageInfo.exists
+                      ? ' · Folder belum ditemukan'
+                      : !destStorageInfo.writable
+                        ? ' · Folder tidak dapat ditulis'
+                        : insufficientSpace
+                          ? ' · Ruang disk tidak cukup'
+                          : ' · Siap ditulis'}
+                  </span>
+                </p>
+              )}
             </div>
 
             {/* 3. Jika terdapat nama file yang sama */}
@@ -524,12 +609,12 @@ export default function ExportScreen({
               </select>
             </div>
 
-            {/* Progres penyimpanan */}
             {isExportingFolder && folderExportProgress && (
               <div className="p-3.5 rounded-xl bg-ps-bg-soft border border-ps-border space-y-2 text-xs">
                 <div className="flex items-center justify-between font-medium text-ps-navy tabular-nums">
                   <span>
-                    Menyimpan {folderExportProgress.processed} dari {folderExportProgress.total} foto
+                    Menyalin & memverifikasi {folderExportProgress.processed} dari{' '}
+                    {folderExportProgress.total} foto
                   </span>
                   <span className="font-mono">{folderExportPct}%</span>
                 </div>
@@ -540,7 +625,7 @@ export default function ExportScreen({
                   />
                 </div>
                 <p className="text-[11px] text-ps-muted tabular-nums">
-                  {folderExportProgress.copiedCount} berhasil disimpan ·{' '}
+                  {folderExportProgress.copiedCount} terverifikasi ·{' '}
                   {folderExportProgress.failedCount} gagal
                 </p>
               </div>
@@ -561,7 +646,7 @@ export default function ExportScreen({
                 }`}
               >
                 <p className="font-semibold tabular-nums">
-                  {folderExportReport.copiedCount} berhasil disimpan ·{' '}
+                  {folderExportReport.copiedCount} file asli terverifikasi ·{' '}
                   {folderExportReport.skippedCount} dilewati ·{' '}
                   {folderExportReport.failedCount} gagal
                 </p>
@@ -579,16 +664,21 @@ export default function ExportScreen({
 
           <button
             type="button"
-            disabled={isExportingFolder || activeExportBatch.length === 0 || !exportFolder.trim()}
+            disabled={
+              isExportingFolder ||
+              activeExportBatch.length === 0 ||
+              !exportFolder.trim() ||
+              insufficientSpace
+            }
             onClick={handleExportToFolder}
             className="w-full py-3 rounded-xl bg-ps-blue hover:bg-ps-blue-hover disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
           >
             {isExportingFolder && <Loader2 size={16} className="animate-spin" />}
-            <span>Simpan Foto</span>
+            <span>Export Originals</span>
           </button>
         </section>
 
-        {/* Bagian 2: Kirim ke Lightroom Classic */}
+        {/* Bagian 2: Lightroom Classic Integration */}
         <section className="lg:col-span-7 ps-card p-6 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-start gap-3 min-w-0">
@@ -596,7 +686,7 @@ export default function ExportScreen({
                 <Send size={18} />
               </div>
               <div className="space-y-0.5 min-w-0">
-                <h2 className="text-base font-bold text-ps-navy">Kirim ke Lightroom Classic</h2>
+                <h2 className="text-base font-bold text-ps-navy">Lightroom Classic Integration</h2>
                 <p className="text-xs text-ps-muted leading-relaxed">
                   Kirim foto pilihanmu langsung ke Adobe Lightroom Classic.
                 </p>
@@ -633,7 +723,6 @@ export default function ExportScreen({
             )}
           </div>
 
-          {/* Status Koneksi Sederhana */}
           <div className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${statusToneClasses}`}>
             {simpleLrStatus.tone === 'ok' ? (
               <CheckCircle2 size={16} className="shrink-0 mt-0.5" />
@@ -648,7 +737,6 @@ export default function ExportScreen({
             </div>
           </div>
 
-          {/* Progres & Hasil Pengiriman ke Lightroom */}
           {isTransferringLightroom && lightroomProgress && (
             <div className="p-3.5 rounded-xl bg-ps-bg-soft border border-ps-blue/40 space-y-2 text-xs">
               <div className="flex justify-between font-medium text-ps-navy tabular-nums">
@@ -719,7 +807,6 @@ export default function ExportScreen({
             </div>
           )}
 
-          {/* Folder Pengiriman */}
           <div className="space-y-2">
             <label
               htmlFor="lr-watched-folder-input"
@@ -760,7 +847,6 @@ export default function ExportScreen({
             </div>
           </div>
 
-          {/* Pengaturan Lightroom */}
           <div className="border-t border-ps-border pt-4 space-y-3">
             <button
               type="button"

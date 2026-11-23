@@ -35,16 +35,20 @@ import {
   type ImportInspectionReport,
   type ImportSourceSelection,
   type PersistedAppSettings,
+  type PersistedSessionState,
   type PhotoItem,
   type ProcessingMode,
   type QualityThresholds,
   type RecentFolderMeta,
   type ScanProgress,
+  type ScanSessionResult,
   type SelectionStatus,
   type SidebarNavId,
   type SortMode,
+  type StorageDriveInfo,
   type ThemeMode,
   type WorkflowStepId,
+  type WorkspaceStorageInfo,
 } from './types/photo';
 
 type WorkspaceView = 'dashboard' | WorkflowStepId | 'gpu-monitor';
@@ -262,6 +266,12 @@ export default function App() {
   const [scanError, setScanError] = useState<string | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [recentProcessed, setRecentProcessed] = useState<ProcessedFeedEntry[]>([]);
+  const [disconnectedDrive, setDisconnectedDrive] = useState<string | null>(null);
+
+  // Multi-drive storage & resumable session state
+  const [storageDrives, setStorageDrives] = useState<StorageDriveInfo[]>([]);
+  const [storageConfig, setStorageConfig] = useState<WorkspaceStorageInfo | null>(null);
+  const [savedSession, setSavedSession] = useState<PersistedSessionState | null>(null);
 
   // Lightroom & Export state
   const [lightroomConfig, setLightroomConfig] = useState<LightroomConfig>(
@@ -389,10 +399,39 @@ export default function App() {
       })
       .catch(() => {});
 
+    invoke<StorageDriveInfo[]>('list_storage_drives')
+      .then((drives) => {
+        if (!cancelled) setStorageDrives(drives);
+      })
+      .catch(() => {});
+
+    invoke<WorkspaceStorageInfo>('get_storage_config')
+      .then((cfg) => {
+        if (!cancelled) setStorageConfig(cfg);
+      })
+      .catch(() => {});
+
+    invoke<PersistedSessionState | null>('get_saved_session')
+      .then((sess) => {
+        if (!cancelled && sess && sess.remainingPaths.length > 0) {
+          setSavedSession(sess);
+          if (sess.completedPhotos.length > 0) {
+            setPhotos(sess.completedPhotos);
+          }
+          if (sess.status === 'paused_drive_disconnected') {
+            setDisconnectedDrive(sess.disconnectedDrive ?? sess.sourceDriveRoot ?? 'Drive sumber');
+          }
+        }
+      })
+      .catch(() => {});
+
     let unlistenScan: (() => void) | undefined;
     listen<ScanProgress>('scan-progress', (event) => {
       const payload = event.payload;
       setScanProgress(payload);
+      if (payload.driveDisconnected) {
+        setDisconnectedDrive(payload.disconnectedDrive ?? 'Drive sumber');
+      }
       if (payload.currentFile && payload.currentFile !== 'Cancelled') {
         const nowStr = new Date().toLocaleTimeString([], {
           hour: '2-digit',
@@ -586,6 +625,54 @@ export default function App() {
     [runningInTauri],
   );
 
+  const applyScanSessionResult = useCallback(
+    async (result: ScanSessionResult) => {
+      setPhotos(result.photos);
+      setActiveFilter('All');
+      setSelectedPhotoId(null);
+      setSelectedIds(new Set());
+      setCompareGroupId(null);
+      setTransferReport(null);
+      setTransferError(null);
+
+      if (result.status === 'paused_drive_disconnected') {
+        setDisconnectedDrive(result.disconnectedDrive ?? 'Drive sumber');
+        if (runningInTauri) {
+          invoke<PersistedSessionState | null>('get_saved_session')
+            .then((sess) => setSavedSession(sess))
+            .catch(() => {});
+          invoke<StorageDriveInfo[]>('list_storage_drives')
+            .then((drives) => setStorageDrives(drives))
+            .catch(() => {});
+        }
+        return;
+      }
+
+      if (result.status === 'cancelled') {
+        setDisconnectedDrive(null);
+        if (runningInTauri) {
+          invoke<PersistedSessionState | null>('get_saved_session')
+            .then((sess) => setSavedSession(sess))
+            .catch(() => {});
+        }
+        return;
+      }
+
+      setDisconnectedDrive(null);
+      setSavedSession(null);
+      setCompletedSteps((prev) => {
+        const next = new Set(prev);
+        next.add('process');
+        return next;
+      });
+
+      if (result.photos.length > 0) {
+        setActiveView('review');
+      }
+    },
+    [runningInTauri],
+  );
+
   const handleStartProcessing = async () => {
     if (!importSelection || importSelection.inspection.totalFiles === 0) return;
     if (!runningInTauri) {
@@ -594,6 +681,7 @@ export default function App() {
     }
 
     setScanError(null);
+    setDisconnectedDrive(null);
     setScanProgress({
       processed: 0,
       total: importSelection.inspection.totalFiles,
@@ -613,38 +701,87 @@ export default function App() {
     setIsScanning(true);
 
     try {
-      const loaded =
+      const result =
         importSelection.mode === 'folder' && importSelection.folderPath
-          ? await invoke<PhotoItem[]>('scan_and_analyze_folder', {
+          ? await invoke<ScanSessionResult>('scan_and_analyze_folder', {
               folderPath: importSelection.folderPath,
               thresholds,
             })
-          : await invoke<PhotoItem[]>('scan_selected_files', {
+          : await invoke<ScanSessionResult>('scan_selected_files', {
               filePaths: importSelection.filePaths,
               thresholds,
             });
 
-      setPhotos(loaded);
-      setActiveFilter('All');
-      setSelectedPhotoId(null);
-      setSelectedIds(new Set());
-      setCompareGroupId(null);
-      setTransferReport(null);
-      setTransferError(null);
-      setCompletedSteps((prev) => {
-        const next = new Set(prev);
-        next.add('process');
-        return next;
-      });
-
-      if (loaded.length > 0) {
-        setActiveView('review');
-      }
+      await applyScanSessionResult(result);
     } catch (e) {
       setScanError(e instanceof Error ? e.message : String(e));
     } finally {
       setIsScanning(false);
     }
+  };
+
+  const handleResumeSession = async () => {
+    if (!runningInTauri) return;
+    setScanError(null);
+    setDisconnectedDrive(null);
+    setActiveView('process');
+    setIsScanning(true);
+    setScanProgress({
+      processed: savedSession?.completedPhotos.length ?? photos.length,
+      total: savedSession?.allSourcePaths.length ?? 0,
+      currentFile: '',
+      failedCount: 0,
+      cancelled: false,
+    });
+
+    try {
+      const result = await invoke<ScanSessionResult>('resume_scan_session', {
+        thresholds,
+      });
+      await applyScanSessionResult(result);
+    } catch (e) {
+      setScanError(e instanceof Error ? e.message : String(e));
+      if (savedSession?.status === 'paused_drive_disconnected') {
+        setDisconnectedDrive(savedSession.disconnectedDrive ?? savedSession.sourceDriveRoot ?? 'Drive sumber');
+      }
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handleDiscardSavedSession = async () => {
+    setDisconnectedDrive(null);
+    setSavedSession(null);
+    if (!runningInTauri) return;
+    try {
+      await invoke('discard_saved_session');
+    } catch {
+      // Ignore discard cleanup error
+    }
+  };
+
+  const handleRefreshDrives = async () => {
+    if (!runningInTauri) return;
+    try {
+      const drives = await invoke<StorageDriveInfo[]>('list_storage_drives');
+      setStorageDrives(drives);
+    } catch {
+      // Ignore drive refresh failure
+    }
+  };
+
+  const handleChangeWorkingDirectory = async (workingDir: string) => {
+    if (!runningInTauri) return;
+    const updated = await invoke<WorkspaceStorageInfo>('set_working_directory', {
+      workingDir,
+    });
+    setStorageConfig(updated);
+  };
+
+  const handleResetWorkingDirectory = async () => {
+    if (!runningInTauri) return;
+    const updated = await invoke<WorkspaceStorageInfo>('reset_working_directory');
+    setStorageConfig(updated);
   };
 
   const handleCancelScan = async () => {
@@ -703,20 +840,23 @@ export default function App() {
     return invoke<number>('clear_thumbnail_cache');
   };
 
-  const applyProcessingModeToBackend = async (nextMode: ProcessingMode) => {
+  const applyProcessingModeToBackend = async (nextMode: ProcessingMode, nextGpuPref?: string) => {
     const targetWorkers = workersForProcessingMode(nextMode);
     await handleWorkerCountChange(targetWorkers);
-    if (runningInTauri && gpuReport && gpuReport.preference !== 'auto') {
-      await handleRunGpuTest('auto');
+    if (runningInTauri && nextGpuPref && (!gpuReport || gpuReport.preference !== nextGpuPref)) {
+      await handleRunGpuTest(nextGpuPref);
     }
   };
 
-  const handleSaveSettings = async (nextSettings: PersistedAppSettings) => {
+  const handleSaveSettings = async (
+    nextSettings: PersistedAppSettings,
+    nextGpuPref?: string,
+  ) => {
     setThemeMode(nextSettings.themeMode);
     setProcessingMode(nextSettings.processingMode);
     setThresholds(nextSettings.thresholds);
     saveAppSettings(nextSettings);
-    await applyProcessingModeToBackend(nextSettings.processingMode);
+    await applyProcessingModeToBackend(nextSettings.processingMode, nextGpuPref);
     setCompletedSteps((prev) => new Set(prev).add('settings'));
   };
 
@@ -730,7 +870,7 @@ export default function App() {
     setProcessingMode(defaults.processingMode);
     setThresholds(defaults.thresholds);
     saveAppSettings(defaults);
-    await applyProcessingModeToBackend(defaults.processingMode);
+    await applyProcessingModeToBackend(defaults.processingMode, 'auto');
   };
 
   const handleRunBenchmark = async () => {
@@ -1063,6 +1203,13 @@ export default function App() {
             currentStep={currentWorkflowStep}
             completedSteps={completedSteps}
             canAccessConfirm={canAccessConfirm}
+            canAccessProcess={
+              isScanning ||
+              canAccessReview ||
+              completedSteps.has('process') ||
+              Boolean(disconnectedDrive) ||
+              Boolean(savedSession)
+            }
             canAccessReview={canAccessReview}
             isScanning={isScanning}
             onSelectStep={(step) => setActiveView(step)}
@@ -1076,15 +1223,18 @@ export default function App() {
                 recentFolders={recentFolders}
                 recentFolderMeta={recentFolderMeta}
                 lightroomConfig={lightroomConfig}
+                storageConfig={storageConfig}
+                savedSession={savedSession}
                 onStartImport={() => setActiveView('import')}
                 onSelectRecentFolder={async (folder) => {
                   setActiveView('import');
                   await handleInspectFolder(folder);
                 }}
                 onGoToReview={() => setActiveView('review')}
-                onGoToGpuMonitor={() => setActiveView('gpu-monitor')}
                 onGoToLightroom={() => setActiveView('export')}
                 onGoToSettings={() => setActiveView('settings')}
+                onResumeSession={handleResumeSession}
+                onDiscardSavedSession={handleDiscardSavedSession}
               />
             )}
 
@@ -1094,11 +1244,13 @@ export default function App() {
                 selection={importSelection}
                 recentFolders={recentFolders}
                 recentFolderMeta={recentFolderMeta}
+                storageDrives={storageDrives}
                 isInspecting={isInspecting}
                 inspectError={inspectError}
                 onInspectFolder={handleInspectFolder}
                 onInspectFiles={handleInspectFiles}
                 onRemoveRecentFolder={handleRemoveRecentFolder}
+                onRefreshDrives={handleRefreshDrives}
                 onContinueToSettings={() => {
                   setCompletedSteps((prev) => new Set(prev).add('import'));
                   setActiveView('settings');
@@ -1108,9 +1260,13 @@ export default function App() {
 
             {activeView === 'settings' && (
               <SettingsScreen
+                runningInTauri={runningInTauri}
                 themeMode={themeMode}
                 processingMode={processingMode}
                 thresholds={thresholds}
+                storageConfig={storageConfig}
+                gpuPreference={gpuReport?.preference ?? 'auto'}
+                activeBackendName={gpuReport?.activeBackendName ?? 'Auto'}
                 onPreviewThemeMode={(nextTheme) => {
                   setThemeMode(nextTheme);
                   saveAppSettings({
@@ -1122,6 +1278,8 @@ export default function App() {
                 onSaveSettings={handleSaveSettings}
                 onResetSettings={handleResetSettings}
                 onClearThumbnailCache={handleClearThumbnailCache}
+                onChangeWorkingDirectory={handleChangeWorkingDirectory}
+                onResetWorkingDirectory={handleResetWorkingDirectory}
               />
             )}
 
@@ -1130,7 +1288,7 @@ export default function App() {
                 selection={importSelection}
                 thresholds={thresholds}
                 gpuReport={gpuReport}
-                workerCount={workerCount}
+                storageConfig={storageConfig}
                 lastProfile={lastPipelineProfile}
                 isScanning={isScanning}
                 onBackToSettings={() => setActiveView('settings')}
@@ -1150,7 +1308,11 @@ export default function App() {
                 lastProfile={lastPipelineProfile}
                 workerCount={workerCount}
                 photoCount={photos.length}
+                disconnectedDrive={disconnectedDrive}
+                savedSession={savedSession}
                 onCancelScan={handleCancelScan}
+                onResumeSession={handleResumeSession}
+                onDiscardSavedSession={handleDiscardSavedSession}
                 onContinueToReview={() => setActiveView('review')}
                 onOpenGpuMonitor={() => setActiveView('gpu-monitor')}
               />
@@ -1186,6 +1348,7 @@ export default function App() {
                 runningInTauri={runningInTauri}
                 allPhotos={photos}
                 selectedPhotos={selectedPhotos}
+                storageDrives={storageDrives}
                 lightroomConfig={lightroomConfig}
                 lightroomConnection={lightroomConnection}
                 isTransferringLightroom={isTransferring}

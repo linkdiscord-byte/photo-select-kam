@@ -352,9 +352,48 @@ fn unique_collision_path(dest_dir: &Path, original_name: &str, reserved: &HashSe
     }
 }
 
+fn compute_stream_fnv1a_step(mut hash: u64, chunk: &[u8]) -> u64 {
+    const PRIME: u64 = 0x100000001b3;
+    for &b in chunk {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn verify_file_checksum(path: &Path, expected_hash: u64, expected_size: u64) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Gagal memverifikasi file hasil salinan: {}", e))?;
+    if meta.len() != expected_size {
+        return Err(format!(
+            "Verifikasi ukuran gagal (diharapkan {} byte, tertulis {} byte)",
+            expected_size,
+            meta.len()
+        ));
+    }
+
+    let mut file = File::open(path)
+        .map_err(|e| format!("Gagal membuka file sementara untuk verifikasi integritas: {}", e))?;
+    let mut buf = vec![0u8; COPY_BUFFER_BYTES];
+    let mut actual_hash: u64 = 0xcbf29ce484222325;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Gagal membaca ulang hasil salinan untuk verifikasi: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        actual_hash = compute_stream_fnv1a_step(actual_hash, &buf[..n]);
+    }
+    if actual_hash != expected_hash {
+        return Err("Verifikasi integritas checksum gagal setelah penyalinan.".into());
+    }
+    Ok(())
+}
+
 /// Copies a single original file safely using a temporary non-image extension (`.photoselect_tmp`)
-/// so Lightroom's Auto Import watcher cannot pick up a partially written file, verifies byte size,
-/// and atomically renames to the final original filename.
+/// so Lightroom's Auto Import watcher cannot pick up a partially written file, verifies byte size
+/// and checksum integrity, and atomically renames to the final original filename.
 fn safe_copy_original_file(
     src_path: &Path,
     dest_dir: &Path,
@@ -374,7 +413,9 @@ fn safe_copy_original_file(
             destination_path: None,
             status: "failed".into(),
             bytes_copied: 0,
-            error: Some("Source file does not exist or is unreadable".into()),
+            error: Some(
+                "File sumber tidak ditemukan atau drive penyimpanan telah terputus.".into(),
+            ),
         };
     }
 
@@ -387,7 +428,7 @@ fn safe_copy_original_file(
                 destination_path: None,
                 status: "failed".into(),
                 bytes_copied: 0,
-                error: Some(format!("Failed to read source metadata: {}", e)),
+                error: Some(format!("Gagal membaca info file sumber: {}", e)),
             };
         }
     };
@@ -425,43 +466,44 @@ fn safe_copy_original_file(
 
     let copy_result: Result<u64, String> = (|| {
         let mut src_file = File::open(src_path)
-            .map_err(|e| format!("Failed to open source file: {}", e))?;
+            .map_err(|e| format!("Gagal membuka file sumber (pastikan drive terhubung): {}", e))?;
         let mut dst_file = File::create(&tmp_dest)
-            .map_err(|e| format!("Failed to create destination file: {}", e))?;
+            .map_err(|e| format!("Gagal membuat file tujuan: {}", e))?;
 
         let mut buf = vec![0u8; COPY_BUFFER_BYTES];
         let mut total_written = 0u64;
+        let mut source_hash: u64 = 0xcbf29ce484222325;
 
         loop {
             let n = src_file
                 .read(&mut buf)
-                .map_err(|e| format!("Failed reading source file: {}", e))?;
+                .map_err(|e| format!("Gagal membaca file sumber: {}", e))?;
             if n == 0 {
                 break;
             }
+            source_hash = compute_stream_fnv1a_step(source_hash, &buf[..n]);
             dst_file
                 .write_all(&buf[..n])
-                .map_err(|e| format!("Failed writing destination file: {}", e))?;
+                .map_err(|e| format!("Gagal menulis file tujuan: {}", e))?;
             total_written += n as u64;
         }
 
         dst_file
             .sync_all()
-            .map_err(|e| format!("Failed flushing destination file to disk: {}", e))?;
+            .map_err(|e| format!("Gagal menyimpan data salinan ke disk: {}", e))?;
         drop(dst_file);
 
-        let tmp_meta = fs::metadata(&tmp_dest)
-            .map_err(|e| format!("Failed to verify copied file metadata: {}", e))?;
-        if tmp_meta.len() != expected_size || total_written != expected_size {
+        if total_written != expected_size {
             return Err(format!(
-                "Size verification failed (expected {} bytes, wrote {} bytes)",
-                expected_size,
-                tmp_meta.len()
+                "Ukuran baca tidak sesuai (diharapkan {} byte, terbaca {} byte)",
+                expected_size, total_written
             ));
         }
 
+        verify_file_checksum(&tmp_dest, source_hash, expected_size)?;
+
         fs::rename(&tmp_dest, &final_dest)
-            .map_err(|e| format!("Failed to finalize filename in watched folder: {}", e))?;
+            .map_err(|e| format!("Gagal menyelesaikan penamaan file di folder tujuan: {}", e))?;
 
         Ok(total_written)
     })();

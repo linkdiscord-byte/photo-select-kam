@@ -103,6 +103,8 @@ export interface ScanProgress {
   currentFile: string;
   failedCount: number;
   cancelled: boolean;
+  driveDisconnected?: boolean;
+  disconnectedDrive?: string | null;
   photosPerSec?: number;
   activeBackend?: string;
   batchSize?: number;
@@ -121,6 +123,8 @@ export interface ImportFileSummary {
 export interface ImportInspectionReport {
   sourceMode: 'folder' | 'files';
   sourceLabel: string;
+  driveRoot?: string | null;
+  driveType?: string;
   totalFiles: number;
   cr2Count: number;
   jpegCount: number;
@@ -140,4 +144,66 @@ export interface ImportSourceSelection {
 export interface RecentFolderMeta {
   lastAccessedAt: string;
   photoCount: number;
+}
+
+export interface StorageDriveInfo {
+  driveLetter: string;
+  label: string;
+  driveType: 'removable' | 'fixed' | 'network' | 'other' | string;
+  driveTypeLabel: string;
+  freeBytes: number;
+  totalBytes: number;
+  isReady: boolean;
+  isSystemDrive: boolean;
+}
+
+export interface WorkspaceStorageInfo {
+  customWorkingDir: string | null;
+  effectiveWorkingDir: string;
+  isCustom: boolean;
+  thumbnailsDir: string;
+  previewsDir: string;
+  cacheDir: string;
+  tempDir: string;
+  sessionsDir: string;
+  freeBytes: number | null;
+  totalBytes: number | null;
+  writable: boolean;
+  driveLabel: string;
+}
+
+export interface FolderStorageInfo {
+  path: string;
+  exists: boolean;
+  writable: boolean;
+  driveRoot: string;
+  driveType: string;
+  freeBytes: number | null;
+  totalBytes: number | null;
+}
+
+export interface PersistedSessionState {
+  sessionId: string;
+  sourceMode: 'folder' | 'files' | string;
+  sourceFolder: string | null;
+  sourceDriveRoot: string | null;
+  sourceDriveType: string;
+  allSourcePaths: string[];
+  completedPhotos: PhotoItem[];
+  remainingPaths: string[];
+  status: 'in_progress' | 'paused_drive_disconnected' | 'cancelled' | 'completed' | string;
+  disconnectedDrive: string | null;
+  thresholds: QualityThresholds;
+  updatedAtSecs: number;
+}
+
+export interface ScanSessionResult {
+  photos: PhotoItem[];
+  status: 'completed' | 'cancelled' | 'paused_drive_disconnected' | string;
+  totalFiles: number;
+  processedFiles: number;
+  remainingFiles: number;
+  disconnectedDrive: string | null;
+  sessionId: string;
+  canResume: boolean;
 }
