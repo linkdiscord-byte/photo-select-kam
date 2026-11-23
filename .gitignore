@@ -1,8 +1,15 @@
 node_modules/
 build/
 dist/
+dist-release/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+*.pfx
+*.p12
+*.cer
+*.crt
+*.key
+*.pem

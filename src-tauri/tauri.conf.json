@@ -1,6 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "PhotoSelect AI",
+  "mainBinaryName": "PhotoSelectAI",
   "version": "0.1.0",
   "identifier": "com.photoselect.ai",
   "build": {
@@ -11,10 +12,36 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "publisher": "PhotoSelect AI",
+    "copyright": "Copyright © 2026 PhotoSelect AI",
+    "category": "Photography",
+    "shortDescription": "AI-Powered Photo Selection Application",
+    "longDescription": "PhotoSelect AI is an offline desktop photography curation application for evaluating sharpness, exposure, and similarity across Canon CR2 RAW and standard image formats with Adobe Lightroom Classic workflow integration.",
     "icon": [
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com",
+      "tsp": true,
+      "allowDowngrades": true,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "compression": "lzma",
+        "installerIcon": "icons/icon.ico",
+        "displayLanguageSelector": false
+      },
+      "wix": {
+        "language": "en-US",
+        "enableElevatedUpdateTask": false,
+        "upgradeCode": "7d9e4d3a-4b1a-5c9b-8f2c-3a6e91d4b802"
+      }
+    }
   },
   "app": {
     "withGlobalTauri": true,
