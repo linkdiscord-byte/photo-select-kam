@@ -496,22 +496,41 @@ pub fn transfer_files_core<F>(
     watched_folder: &Path,
     source_paths: &[String],
     duplicate_strategy: &str,
+    on_progress: F,
+) -> Result<LightroomTransferReport, String>
+where
+    F: FnMut(LightroomTransferProgress),
+{
+    transfer_files_with_note(
+        watched_folder,
+        source_paths,
+        duplicate_strategy,
+        "Original files were copied safely to the Lightroom watched folder. Adobe Lightroom Classic will automatically move and import them when Auto Import is enabled.",
+        on_progress,
+    )
+}
+
+pub fn transfer_files_with_note<F>(
+    target_folder: &Path,
+    source_paths: &[String],
+    duplicate_strategy: &str,
+    completion_note: &str,
     mut on_progress: F,
 ) -> Result<LightroomTransferReport, String>
 where
     F: FnMut(LightroomTransferProgress),
 {
-    if watched_folder.as_os_str().is_empty() || !watched_folder.is_dir() {
+    if target_folder.as_os_str().is_empty() || !target_folder.is_dir() {
         return Err(format!(
-            "Lightroom watched folder is missing or invalid: {}",
-            watched_folder.display()
+            "Destination folder is missing or invalid: {}",
+            target_folder.display()
         ));
     }
 
-    if !check_directory_writable(watched_folder) {
+    if !check_directory_writable(target_folder) {
         return Err(format!(
-            "Lightroom watched folder is not writable: {}",
-            watched_folder.display()
+            "Destination folder is not writable: {}",
+            target_folder.display()
         ));
     }
 
@@ -530,7 +549,7 @@ where
 
     for (idx, raw_path) in source_paths.iter().enumerate() {
         let src_path = Path::new(raw_path);
-        let res = safe_copy_original_file(src_path, watched_folder, strategy, &mut reserved_names);
+        let res = safe_copy_original_file(src_path, target_folder, strategy, &mut reserved_names);
         match res.status.as_str() {
             "copied" => copied_count += 1,
             "skipped_duplicate" => skipped_count += 1,
@@ -558,12 +577,12 @@ where
 
     Ok(LightroomTransferReport {
         summary_status,
-        watched_folder: watched_folder.to_string_lossy().into_owned(),
+        watched_folder: target_folder.to_string_lossy().into_owned(),
         total_requested: total,
         copied_count,
         skipped_count,
         failed_count,
-        import_note: "Original files were copied safely to the Lightroom watched folder. Adobe Lightroom Classic will automatically move and import them when Auto Import is enabled.".into(),
+        import_note: completion_note.to_string(),
         results,
     })
 }
@@ -609,6 +628,31 @@ pub async fn send_to_lightroom(
     })
     .await
     .map_err(|e| format!("Background Lightroom transfer worker failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_photos_to_folder(
+    app: AppHandle,
+    destination_folder: String,
+    source_paths: Vec<String>,
+    duplicate_strategy: Option<String>,
+) -> Result<LightroomTransferReport, String> {
+    let folder = PathBuf::from(destination_folder.trim());
+    let strategy = duplicate_strategy.unwrap_or_else(|| "skip".into());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        transfer_files_with_note(
+            &folder,
+            &source_paths,
+            &strategy,
+            "Original photographs were copied intact with verified byte sizes to the destination folder.",
+            |progress| {
+                let _ = app.emit("export-transfer-progress", progress);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Background photo export worker failed: {}", e))?
 }
 
 #[tauri::command]

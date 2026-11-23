@@ -12,11 +12,45 @@ export type FilterMode =
 
 export type SortMode = 'name' | 'quality' | 'sharpness';
 
+export type ThemeMode = 'light' | 'dark' | 'system';
+
+export type ProcessingMode = 'automatic' | 'battery' | 'performance';
+
+export type WorkflowStepId =
+  | 'import'
+  | 'settings'
+  | 'confirm'
+  | 'process'
+  | 'review'
+  | 'export';
+
+export type SidebarNavId =
+  | 'dashboard'
+  | 'import'
+  | 'processing'
+  | 'library'
+  | 'recommended'
+  | 'review'
+  | 'rejected'
+  | 'similar'
+  | 'gpu-monitor'
+  | 'lightroom'
+  | 'settings';
+
 export interface QualityThresholds {
   blurSharpnessThreshold: number;
   recommendedScoreThreshold: number;
   darkBrightnessThreshold: number;
   brightBrightnessThreshold: number;
+  enableBlurDetection: boolean;
+  enableExposureAnalysis: boolean;
+  detectUnderexposed: boolean;
+  detectOverexposed: boolean;
+  enableSharpnessEvaluation: boolean;
+  enableSimilarityDetection: boolean;
+  similarityThreshold: number;
+  groupSimilarPhotos: boolean;
+  detectRawPlusJpegPairs: boolean;
 }
 
 export const DEFAULT_THRESHOLDS: QualityThresholds = {
@@ -24,7 +58,22 @@ export const DEFAULT_THRESHOLDS: QualityThresholds = {
   recommendedScoreThreshold: 60,
   darkBrightnessThreshold: 22,
   brightBrightnessThreshold: 82,
+  enableBlurDetection: true,
+  enableExposureAnalysis: true,
+  detectUnderexposed: true,
+  detectOverexposed: true,
+  enableSharpnessEvaluation: true,
+  enableSimilarityDetection: true,
+  similarityThreshold: 6,
+  groupSimilarPhotos: true,
+  detectRawPlusJpegPairs: true,
 };
+
+export interface PersistedAppSettings {
+  themeMode: ThemeMode;
+  processingMode: ProcessingMode;
+  thresholds: QualityThresholds;
+}
 
 export interface PhotoItem {
   id: string;
@@ -59,4 +108,36 @@ export interface ScanProgress {
   batchSize?: number;
   cr2DecodeMs?: number;
   gpuInferenceMs?: number;
+}
+
+export interface ImportFileSummary {
+  fileName: string;
+  path: string;
+  format: string;
+  isRaw: boolean;
+  fileSize: number;
+}
+
+export interface ImportInspectionReport {
+  sourceMode: 'folder' | 'files';
+  sourceLabel: string;
+  totalFiles: number;
+  cr2Count: number;
+  jpegCount: number;
+  otherCount: number;
+  totalSizeBytes: number;
+  duplicateNameCount: number;
+  sampleFiles: ImportFileSummary[];
+}
+
+export interface ImportSourceSelection {
+  mode: 'folder' | 'files';
+  folderPath: string | null;
+  filePaths: string[];
+  inspection: ImportInspectionReport;
+}
+
+export interface RecentFolderMeta {
+  lastAccessedAt: string;
+  photoCount: number;
 }

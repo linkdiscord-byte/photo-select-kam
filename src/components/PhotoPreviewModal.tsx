@@ -1,13 +1,17 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  Award,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Cpu,
+  Eye,
   Loader2,
   X,
-  CheckCircle2,
-  AlertTriangle,
   XCircle,
-  Cpu,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core';
 import type { PhotoItem, SelectionStatus } from '../types/photo';
@@ -37,6 +41,7 @@ export default function PhotoPreviewModal({
   const [loading, setLoading] = useState(true);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [useFullRaw, setUseFullRaw] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
 
   const runningInTauri =
     isTauri() ||
@@ -45,6 +50,7 @@ export default function PhotoPreviewModal({
 
   useEffect(() => {
     setUseFullRaw(false);
+    setZoomed(false);
   }, [photo.id]);
 
   useEffect(() => {
@@ -104,43 +110,57 @@ export default function PhotoPreviewModal({
   }, [photo.id, hasPrev, hasNext, onClose, onPrev, onNext, onStatusChange]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/90 flex flex-col">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-neutral-800 bg-neutral-950">
+    <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex flex-col">
+      {/* Top Preview Bar */}
+      <div className="flex items-center justify-between px-5 py-3 border-b border-ps-border bg-ps-card">
         <div className="flex items-center gap-3 min-w-0">
-          <span className="font-medium text-sm text-neutral-100 truncate">{photo.fileName}</span>
-          <span className="text-[11px] uppercase px-2 py-0.5 rounded bg-neutral-800 text-neutral-300">
+          <span className="font-bold text-sm text-ps-navy truncate">{photo.fileName}</span>
+          <span className="text-[11px] font-mono font-semibold uppercase px-2 py-0.5 rounded-md bg-ps-bg text-ps-blue border border-ps-border">
             {photo.isRaw ? `RAW · ${photo.format}` : photo.format}
           </span>
           {isBestPhoto && (
-            <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-ps-success-bg text-ps-success border border-ps-success-border flex items-center gap-1">
+              <Award size={11} />
               Best Photo
             </span>
           )}
           {photo.decodeSource && (
-            <span className="text-xs text-neutral-400 hidden md:inline">
+            <span className="text-xs text-ps-muted hidden md:inline">
               Source: {useFullRaw ? 'Full RAW Decode' : photo.decodeSource}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setZoomed((z) => !z)}
+            className="text-xs px-2.5 py-1.5 rounded-lg border border-ps-border bg-ps-bg-soft hover:bg-ps-bg text-ps-text font-medium flex items-center gap-1.5"
+          >
+            {zoomed ? <ZoomOut size={14} /> : <ZoomIn size={14} />}
+            <span>{zoomed ? 'Fit Screen' : 'Zoom 100%'}</span>
+          </button>
+
           {photo.isRaw && !photo.error && (
             <button
+              type="button"
               onClick={() => setUseFullRaw((v) => !v)}
-              className={`text-xs px-2.5 py-1 rounded border flex items-center gap-1.5 ${
+              className={`text-xs px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors ${
                 useFullRaw
-                  ? 'bg-blue-600 border-blue-500 text-white'
-                  : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:bg-neutral-800'
+                  ? 'bg-ps-blue border-ps-blue text-white'
+                  : 'bg-ps-bg-soft border-ps-border text-ps-text hover:bg-ps-bg'
               }`}
               title="Switch between embedded CR2 JPEG preview and full RAW sensor decode"
             >
               <Cpu size={13} />
-              {useFullRaw ? 'Using Full RAW' : 'Decode Full RAW'}
+              <span>{useFullRaw ? 'Using Full RAW' : 'Decode Full RAW'}</span>
             </button>
           )}
+
           <button
+            type="button"
             onClick={onClose}
-            className="p-1.5 rounded hover:bg-neutral-800 text-neutral-300"
+            className="p-1.5 rounded-lg hover:bg-ps-bg text-ps-muted hover:text-ps-navy"
             aria-label="Close preview"
           >
             <X size={18} />
@@ -148,82 +168,101 @@ export default function PhotoPreviewModal({
         </div>
       </div>
 
-      <div className="flex-1 flex min-h-0">
-        <div className="flex-1 relative flex items-center justify-center p-4 overflow-hidden">
+      {/* Main Canvas + Inspector */}
+      <div className="flex-1 flex min-h-0 bg-ps-bg">
+        <div className="flex-1 relative flex min-w-0 min-h-0">
           {hasPrev && (
             <button
+              type="button"
               onClick={onPrev}
-              className="absolute left-4 z-10 p-2 rounded-full bg-neutral-900/80 hover:bg-neutral-800 text-neutral-100 border border-neutral-700"
+              className="absolute left-4 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-ps-card/95 hover:bg-ps-card text-ps-navy border border-ps-border shadow-md"
               aria-label="Previous photo"
             >
-              <ChevronLeft size={22} />
+              <ChevronLeft size={20} />
             </button>
           )}
 
-          {loading ? (
-            <div className="flex flex-col items-center gap-2 text-neutral-400 text-sm">
-              <Loader2 size={28} className="animate-spin text-blue-500" />
-              <span>{useFullRaw ? 'Decoding CR2 RAW sensor data...' : 'Loading preview...'}</span>
-            </div>
-          ) : previewSrc ? (
-            <img
-              src={previewSrc}
-              alt={photo.fileName}
-              className="max-w-full max-h-full object-contain rounded"
-              onError={() => setPreviewError('Failed to display decoded preview image.')}
-            />
-          ) : (
-            <div className="text-center max-w-md p-6 bg-neutral-900 border border-red-900/50 rounded">
-              <p className="text-red-400 text-sm font-medium mb-1">Preview Unavailable</p>
-              <p className="text-xs text-neutral-400">{previewError || 'Unable to decode file.'}</p>
-            </div>
-          )}
+          <div
+            className={`flex-1 flex items-center justify-center p-5 ${
+              zoomed ? 'overflow-auto' : 'overflow-hidden'
+            }`}
+          >
+            {loading ? (
+              <div className="flex flex-col items-center gap-2 text-ps-text text-sm">
+                <Loader2 size={28} className="animate-spin text-ps-blue" />
+                <span>{useFullRaw ? 'Decoding CR2 RAW sensor data...' : 'Loading preview...'}</span>
+              </div>
+            ) : previewSrc ? (
+              <img
+                src={previewSrc}
+                alt={photo.fileName}
+                onClick={() => setZoomed((z) => !z)}
+                className={`rounded-xl shadow-md cursor-zoom-in ${
+                  zoomed
+                    ? 'max-w-none max-h-none cursor-zoom-out'
+                    : 'max-w-full max-h-full object-contain'
+                }`}
+                onError={() => setPreviewError('Failed to display decoded preview image.')}
+              />
+            ) : (
+              <div className="text-center max-w-md p-6 ps-card border-ps-error-border">
+                <AlertTriangle size={22} className="mx-auto mb-2 text-ps-error" />
+                <p className="text-ps-error text-sm font-bold mb-1">Preview Unavailable</p>
+                <p className="text-xs text-ps-muted">{previewError || 'Unable to decode file.'}</p>
+              </div>
+            )}
+          </div>
 
           {hasNext && (
             <button
+              type="button"
               onClick={onNext}
-              className="absolute right-4 z-10 p-2 rounded-full bg-neutral-900/80 hover:bg-neutral-800 text-neutral-100 border border-neutral-700"
+              className="absolute right-4 top-1/2 -translate-y-1/2 z-10 p-2.5 rounded-full bg-ps-card/95 hover:bg-ps-card text-ps-navy border border-ps-border shadow-md"
               aria-label="Next photo"
             >
-              <ChevronRight size={22} />
+              <ChevronRight size={20} />
             </button>
           )}
         </div>
 
-        <aside className="w-72 border-l border-neutral-800 bg-neutral-950 p-4 flex flex-col gap-4 text-xs">
+        {/* Right Metadata & Decision Inspector */}
+        <aside className="w-76 shrink-0 border-l border-ps-border bg-ps-card p-4 flex flex-col gap-5 text-xs overflow-y-auto">
           <div>
-            <h3 className="text-neutral-400 uppercase tracking-wider text-[10px] mb-2">
+            <h3 className="text-ps-muted font-semibold uppercase tracking-wider text-[10px] mb-2.5">
               Selection Decision
             </h3>
             <div className="grid grid-cols-3 gap-1.5">
               <button
+                type="button"
                 onClick={() => onStatusChange(photo.id, 'Recommended')}
-                className={`py-1.5 px-2 rounded border flex flex-col items-center gap-1 ${
+                className={`py-2 px-2 rounded-xl border flex flex-col items-center gap-1 font-semibold transition-colors ${
                   photo.selectionStatus === 'Recommended'
-                    ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
-                    : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-neutral-200'
+                    ? 'bg-ps-success border-ps-success text-white'
+                    : 'bg-ps-bg-soft border-ps-border text-ps-text hover:bg-ps-success-bg'
                 }`}
               >
                 <CheckCircle2 size={14} />
                 <span>Keep (1)</span>
               </button>
               <button
+                type="button"
                 onClick={() => onStatusChange(photo.id, 'Review')}
-                className={`py-1.5 px-2 rounded border flex flex-col items-center gap-1 ${
+                className={`py-2 px-2 rounded-xl border flex flex-col items-center gap-1 font-semibold transition-colors ${
                   photo.selectionStatus === 'Review'
-                    ? 'bg-amber-600/20 border-amber-500 text-amber-300'
-                    : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-neutral-200'
+                    ? 'bg-ps-warning border-ps-warning text-white'
+                    : 'bg-ps-bg-soft border-ps-border text-ps-text hover:bg-ps-warn-bg'
                 }`}
               >
-                <AlertTriangle size={14} />
+                <Eye size={14} />
                 <span>Review (2)</span>
               </button>
               <button
+                type="button"
                 onClick={() => onStatusChange(photo.id, 'Rejected')}
-                className={`py-1.5 px-2 rounded border flex flex-col items-center gap-1 ${
+                className={`py-2 px-2 rounded-xl border flex flex-col items-center gap-1 font-semibold transition-colors ${
                   photo.selectionStatus === 'Rejected'
-                    ? 'bg-red-600/20 border-red-500 text-red-300'
-                    : 'bg-neutral-900 border-neutral-800 text-neutral-400 hover:text-neutral-200'
+                    ? 'bg-ps-error border-ps-error text-white'
+                    : 'bg-ps-bg-soft border-ps-border text-ps-text hover:bg-ps-error-bg'
                 }`}
               >
                 <XCircle size={14} />
@@ -232,59 +271,69 @@ export default function PhotoPreviewModal({
             </div>
           </div>
 
-          <div className="border-t border-neutral-800 pt-3 space-y-2">
-            <h3 className="text-neutral-400 uppercase tracking-wider text-[10px]">
-              Quality & Blur Analysis
+          <div className="border-t border-ps-border pt-4 space-y-2.5">
+            <h3 className="text-ps-muted font-semibold uppercase tracking-wider text-[10px]">
+              Quality &amp; Blur Analysis
             </h3>
             <div className="flex justify-between">
-              <span className="text-neutral-400">Quality Score</span>
-              <span className="font-mono text-neutral-100">
+              <span className="text-ps-muted">Quality Score</span>
+              <span className="font-mono font-bold text-ps-navy">
                 {photo.qualityScore !== null ? `${photo.qualityScore.toFixed(1)} / 100` : 'N/A'}
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-neutral-400">Sharpness</span>
-              <span className="font-mono text-neutral-100">
+              <span className="text-ps-muted">Sharpness</span>
+              <span className={`font-mono font-semibold ${photo.isBlurry ? 'text-ps-error' : 'text-ps-success'}`}>
                 {photo.sharpnessScore !== null ? `${photo.sharpnessScore.toFixed(1)}` : 'N/A'}
                 {photo.isBlurry ? ' (Blurry)' : ''}
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-neutral-400">Brightness</span>
-              <span className="font-mono text-neutral-100">
+              <span className="text-ps-muted">Brightness</span>
+              <span className="font-mono text-ps-navy">
                 {photo.brightnessScore !== null ? `${photo.brightnessScore.toFixed(1)}%` : 'N/A'}
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-neutral-400">Exposure</span>
-              <span className="text-neutral-100">{photo.exposureStatus}</span>
+              <span className="text-ps-muted">Exposure</span>
+              <span className="font-semibold text-ps-text">{photo.exposureStatus}</span>
             </div>
           </div>
 
-          <div className="border-t border-neutral-800 pt-3 space-y-2">
-            <h3 className="text-neutral-400 uppercase tracking-wider text-[10px]">File Details</h3>
+          <div className="border-t border-ps-border pt-4 space-y-2.5">
+            <h3 className="text-ps-muted font-semibold uppercase tracking-wider text-[10px]">
+              File Details
+            </h3>
             <div className="flex justify-between">
-              <span className="text-neutral-400">Dimensions</span>
-              <span className="font-mono text-neutral-100">
+              <span className="text-ps-muted">Dimensions</span>
+              <span className="font-mono text-ps-navy">
                 {photo.width && photo.height ? `${photo.width} × ${photo.height}` : 'Unknown'}
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-neutral-400">File Size</span>
-              <span className="font-mono text-neutral-100">
+              <span className="text-ps-muted">File Size</span>
+              <span className="font-mono text-ps-navy">
                 {(photo.fileSize / (1024 * 1024)).toFixed(2)} MB
               </span>
             </div>
             {photo.duplicateGroup && (
               <div className="flex justify-between">
-                <span className="text-neutral-400">Similarity Group</span>
-                <span className="font-mono text-blue-400">{photo.duplicateGroup}</span>
+                <span className="text-ps-muted">Similarity Group</span>
+                <span className="font-mono font-semibold text-ps-blue">
+                  {photo.duplicateGroup}
+                </span>
               </div>
             )}
+            <div className="pt-1">
+              <span className="text-ps-muted block mb-1">Source Path</span>
+              <p className="font-mono text-[11px] text-ps-text break-all bg-ps-bg-soft p-2 rounded-lg border border-ps-border">
+                {photo.path}
+              </p>
+            </div>
           </div>
 
           {previewError && (
-            <div className="mt-auto p-2 rounded bg-amber-950/50 border border-amber-800 text-amber-300">
+            <div className="mt-auto p-3 rounded-xl bg-ps-warn-bg border border-ps-warn-border text-ps-warn-text">
               {previewError}
             </div>
           )}

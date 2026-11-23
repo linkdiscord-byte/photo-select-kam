@@ -3,6 +3,14 @@ use image::{imageops::FilterType, DynamicImage};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_similarity_threshold() -> u32 {
+    6
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityThresholds {
@@ -10,6 +18,24 @@ pub struct QualityThresholds {
     pub recommended_score_threshold: f64,
     pub dark_brightness_threshold: f64,
     pub bright_brightness_threshold: f64,
+    #[serde(default = "default_true")]
+    pub enable_blur_detection: bool,
+    #[serde(default = "default_true")]
+    pub enable_exposure_analysis: bool,
+    #[serde(default = "default_true")]
+    pub detect_underexposed: bool,
+    #[serde(default = "default_true")]
+    pub detect_overexposed: bool,
+    #[serde(default = "default_true")]
+    pub enable_sharpness_evaluation: bool,
+    #[serde(default = "default_true")]
+    pub enable_similarity_detection: bool,
+    #[serde(default = "default_similarity_threshold")]
+    pub similarity_threshold: u32,
+    #[serde(default = "default_true")]
+    pub group_similar_photos: bool,
+    #[serde(default = "default_true")]
+    pub detect_raw_plus_jpeg_pairs: bool,
 }
 
 impl Default for QualityThresholds {
@@ -19,6 +45,15 @@ impl Default for QualityThresholds {
             recommended_score_threshold: 60.0,
             dark_brightness_threshold: 22.0,
             bright_brightness_threshold: 82.0,
+            enable_blur_detection: true,
+            enable_exposure_analysis: true,
+            detect_underexposed: true,
+            detect_overexposed: true,
+            enable_sharpness_evaluation: true,
+            enable_similarity_detection: true,
+            similarity_threshold: 6,
+            group_similar_photos: true,
+            detect_raw_plus_jpeg_pairs: true,
         }
     }
 }
@@ -183,26 +218,40 @@ pub fn score_from_metrics(
     let clipped_dark_ratio = (metrics[3] as f64).clamp(0.0, 1.0);
     let clipped_bright_ratio = (metrics[4] as f64).clamp(0.0, 1.0);
 
-    let exposure_status = if mean_brightness < thresholds.dark_brightness_threshold
-        || clipped_dark_ratio > 0.65
+    let exposure_status = if !thresholds.enable_exposure_analysis {
+        "Normal".to_string()
+    } else if thresholds.detect_underexposed
+        && (mean_brightness < thresholds.dark_brightness_threshold || clipped_dark_ratio > 0.65)
     {
         "Too Dark".to_string()
-    } else if mean_brightness > thresholds.bright_brightness_threshold
-        || clipped_bright_ratio > 0.55
+    } else if thresholds.detect_overexposed
+        && (mean_brightness > thresholds.bright_brightness_threshold || clipped_bright_ratio > 0.55)
     {
         "Too Bright".to_string()
     } else {
         "Normal".to_string()
     };
 
-    let is_blurry = sharpness_score < thresholds.blur_sharpness_threshold;
+    let is_blurry = if thresholds.enable_blur_detection {
+        sharpness_score < thresholds.blur_sharpness_threshold
+    } else {
+        false
+    };
 
     let dist_from_mid = (mean_brightness - 50.0).abs();
     let base_exposure_score = (100.0 - dist_from_mid * 1.4).clamp(0.0, 100.0);
     let clip_penalty = (clipped_dark_ratio.max(clipped_bright_ratio) * 40.0).clamp(0.0, 40.0);
     let exposure_score = (base_exposure_score - clip_penalty).clamp(0.0, 100.0);
 
-    let quality_score = (sharpness_score * 0.70 + exposure_score * 0.30).clamp(0.0, 100.0);
+    let quality_score = match (
+        thresholds.enable_sharpness_evaluation,
+        thresholds.enable_exposure_analysis,
+    ) {
+        (true, true) => (sharpness_score * 0.70 + exposure_score * 0.30).clamp(0.0, 100.0),
+        (true, false) => sharpness_score.clamp(0.0, 100.0),
+        (false, true) => exposure_score.clamp(0.0, 100.0),
+        (false, false) => 75.0,
+    };
     let selection_status =
         classify_selection(quality_score, is_blurry, &exposure_status, thresholds);
 

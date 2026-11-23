@@ -15,8 +15,8 @@ use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Rgb};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,6 +75,30 @@ pub struct ScanProgressPayload {
     pub batch_size: u32,
     pub cr2_decode_ms: f64,
     pub gpu_inference_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFileSummary {
+    pub file_name: String,
+    pub path: String,
+    pub format: String,
+    pub is_raw: bool,
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportInspectionReport {
+    pub source_mode: String,
+    pub source_label: String,
+    pub total_files: usize,
+    pub cr2_count: usize,
+    pub jpeg_count: usize,
+    pub other_count: usize,
+    pub total_size_bytes: u64,
+    pub duplicate_name_count: usize,
+    pub sample_files: Vec<ImportFileSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +201,157 @@ fn discover_photos(folder_path: &Path) -> Result<Vec<DiscoveredFile>, String> {
     });
 
     Ok(files)
+}
+
+fn discover_selected_files(file_paths: &[String]) -> Result<Vec<DiscoveredFile>, String> {
+    let mut seen_paths = HashSet::new();
+    let mut files = Vec::new();
+
+    for raw in file_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_dir() {
+            if let Ok(folder_files) = discover_photos(&path) {
+                for f in folder_files {
+                    let key = f.path.to_string_lossy().into_owned();
+                    if seen_paths.insert(key) {
+                        files.push(f);
+                    }
+                }
+            }
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let ext = match path.extension().and_then(|s| s.to_str()) {
+            Some(e) if is_supported_photo_extension(e) => e.to_ascii_lowercase(),
+            _ => continue,
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        if !seen_paths.insert(path_str) {
+            continue;
+        }
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let is_raw = is_cr2_extension(&ext);
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".into());
+
+        files.push(DiscoveredFile {
+            path,
+            file_name,
+            file_size: meta.len(),
+            modified_secs,
+            format: ext,
+            is_raw,
+        });
+    }
+
+    files.sort_by(|a, b| {
+        a.file_name
+            .to_ascii_lowercase()
+            .cmp(&b.file_name.to_ascii_lowercase())
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+
+    Ok(files)
+}
+
+fn build_import_inspection(
+    source_mode: &str,
+    source_label: String,
+    files: &[DiscoveredFile],
+) -> ImportInspectionReport {
+    let mut cr2_count = 0usize;
+    let mut jpeg_count = 0usize;
+    let mut other_count = 0usize;
+    let mut total_size_bytes = 0u64;
+    let mut stem_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for f in files {
+        total_size_bytes = total_size_bytes.saturating_add(f.file_size);
+        if f.is_raw {
+            cr2_count += 1;
+        } else if f.format == "jpg" || f.format == "jpeg" {
+            jpeg_count += 1;
+        } else {
+            other_count += 1;
+        }
+        let stem = Path::new(&f.file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&f.file_name)
+            .to_ascii_lowercase();
+        *stem_counts.entry(stem).or_insert(0) += 1;
+    }
+
+    let duplicate_name_count = stem_counts.values().filter(|&&count| count > 1).count();
+    let sample_files = files
+        .iter()
+        .take(50)
+        .map(|f| ImportFileSummary {
+            file_name: f.file_name.clone(),
+            path: f.path.to_string_lossy().into_owned(),
+            format: f.format.clone(),
+            is_raw: f.is_raw,
+            file_size: f.file_size,
+        })
+        .collect();
+
+    ImportInspectionReport {
+        source_mode: source_mode.to_string(),
+        source_label,
+        total_files: files.len(),
+        cr2_count,
+        jpeg_count,
+        other_count,
+        total_size_bytes,
+        duplicate_name_count,
+        sample_files,
+    }
+}
+
+#[tauri::command]
+pub async fn inspect_import_folder(folder_path: String) -> Result<ImportInspectionReport, String> {
+    let trimmed = folder_path.trim().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = PathBuf::from(&trimmed);
+        let files = discover_photos(&folder)?;
+        Ok(build_import_inspection("folder", trimmed, &files))
+    })
+    .await
+    .map_err(|e| format!("Failed inspecting import folder: {}", e))?
+}
+
+#[tauri::command]
+pub async fn inspect_import_files(
+    file_paths: Vec<String>,
+) -> Result<ImportInspectionReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let files = discover_selected_files(&file_paths)?;
+        let label = if files.is_empty() {
+            "No supported image files selected".into()
+        } else {
+            format!("{} selected file(s)", files.len())
+        };
+        Ok(build_import_inspection("files", label, &files))
+    })
+    .await
+    .map_err(|e| format!("Failed inspecting selected files: {}", e))?
 }
 
 fn fnv1a_cache_key(path: &Path, file_size: u64, modified_secs: u64, suffix: &str) -> String {
@@ -310,7 +485,24 @@ fn decode_and_prepare_file(
     }
 }
 
-fn assign_duplicate_groups(photos: &mut [PhotoItem]) {
+fn is_same_stem_raw_jpeg_pair(a: &PhotoItem, b: &PhotoItem) -> bool {
+    if a.is_raw == b.is_raw {
+        return false;
+    }
+    let pa = Path::new(&a.path);
+    let pb = Path::new(&b.path);
+    let stem_a = pa.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem_b = pb.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    !stem_a.is_empty()
+        && stem_a.eq_ignore_ascii_case(stem_b)
+        && pa.parent() == pb.parent()
+}
+
+fn assign_duplicate_groups_with_options(
+    photos: &mut [PhotoItem],
+    max_hamming: u32,
+    detect_raw_plus_jpeg_pairs: bool,
+) {
     let mut group_counter = 1usize;
     let len = photos.len();
 
@@ -318,22 +510,28 @@ fn assign_duplicate_groups(photos: &mut [PhotoItem]) {
         if photos[i].duplicate_group.is_some() {
             continue;
         }
-        let hash_i = match &photos[i].dhash {
-            Some(h) => h.clone(),
-            None => continue,
-        };
+        let hash_i = photos[i].dhash.clone();
 
         let mut matches = Vec::new();
         for j in (i + 1)..len {
             if photos[j].duplicate_group.is_some() {
                 continue;
             }
-            if let Some(hash_j) = &photos[j].dhash {
-                if let Some(dist) = hamming_distance_hex(&hash_i, hash_j) {
-                    if dist <= 6 {
-                        matches.push(j);
-                    }
+
+            let raw_pair = is_same_stem_raw_jpeg_pair(&photos[i], &photos[j]);
+            if raw_pair && !detect_raw_plus_jpeg_pairs {
+                continue;
+            }
+
+            let visually_similar = match (&hash_i, &photos[j].dhash) {
+                (Some(h1), Some(h2)) => {
+                    hamming_distance_hex(h1, h2).is_some_and(|dist| dist <= max_hamming)
                 }
+                _ => false,
+            };
+
+            if (raw_pair && detect_raw_plus_jpeg_pairs) || visually_similar {
+                matches.push(j);
             }
         }
 
@@ -346,6 +544,11 @@ fn assign_duplicate_groups(photos: &mut [PhotoItem]) {
             }
         }
     }
+}
+
+#[allow(dead_code)]
+fn assign_duplicate_groups_with_threshold(photos: &mut [PhotoItem], max_hamming: u32) {
+    assign_duplicate_groups_with_options(photos, max_hamming, true);
 }
 
 fn identify_bottleneck(stages: &PipelineStageTimings) -> (String, f64) {
@@ -471,6 +674,30 @@ pub fn scan_folder_core_profiled<F>(
     cancelled: &Arc<AtomicBool>,
     gpu_state: Option<&GpuEngineState>,
     worker_override: Option<usize>,
+    on_progress: F,
+) -> Result<(Vec<PhotoItem>, PipelineProfileReport), String>
+where
+    F: FnMut(ScanProgressPayload) + Send,
+{
+    let files = discover_photos(folder_path)?;
+    scan_discovered_files_core_profiled(
+        files,
+        thumb_cache_dir,
+        thresholds,
+        cancelled,
+        gpu_state,
+        worker_override,
+        on_progress,
+    )
+}
+
+fn scan_discovered_files_core_profiled<F>(
+    files: Vec<DiscoveredFile>,
+    thumb_cache_dir: &Path,
+    thresholds: &QualityThresholds,
+    cancelled: &Arc<AtomicBool>,
+    gpu_state: Option<&GpuEngineState>,
+    worker_override: Option<usize>,
     mut on_progress: F,
 ) -> Result<(Vec<PhotoItem>, PipelineProfileReport), String>
 where
@@ -478,7 +705,6 @@ where
 {
     let t_scan_start = Instant::now();
     cancelled.store(false, Ordering::SeqCst);
-    let files = discover_photos(folder_path)?;
     let total = files.len();
 
     let (initial_backend, initial_backend_name, initial_profile, gpu_verified, resolved_workers) =
@@ -772,9 +998,15 @@ where
         stages.ui_update_ms += t_ui.elapsed().as_secs_f64() * 1000.0;
     }
 
-    // Stage 3: Similarity detection (dHash clustering)
+    // Stage 3: Similarity detection (dHash clustering & RAW+JPEG pairing)
     let t_sim = Instant::now();
-    assign_duplicate_groups(&mut results);
+    if thresholds.enable_similarity_detection && thresholds.group_similar_photos {
+        assign_duplicate_groups_with_options(
+            &mut results,
+            thresholds.similarity_threshold.clamp(1, 24),
+            thresholds.detect_raw_plus_jpeg_pairs,
+        );
+    }
     stages.similarity_detection_ms += t_sim.elapsed().as_secs_f64() * 1000.0;
 
     let total_wall_ms = t_scan_start.elapsed().as_secs_f64() * 1000.0;
@@ -883,6 +1115,46 @@ pub async fn scan_and_analyze_folder(
     })
     .await
     .map_err(|e| format!("Background scan worker failed: {}", e))??;
+
+    let _ = app.emit("pipeline-profile-update", &profile_report);
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn scan_selected_files(
+    app: AppHandle,
+    state: State<'_, ScanState>,
+    gpu_state: State<'_, GpuEngineState>,
+    file_paths: Vec<String>,
+    thresholds: Option<QualityThresholds>,
+) -> Result<Vec<PhotoItem>, String> {
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache directory: {}", e))?
+        .join("thumbnails");
+
+    let cancelled = state.cancelled.clone();
+    let gpu = gpu_state.inner().clone();
+    let cfg = thresholds.unwrap_or_default();
+
+    let app_clone = app.clone();
+    let (items, profile_report) = tauri::async_runtime::spawn_blocking(move || {
+        let files = discover_selected_files(&file_paths)?;
+        scan_discovered_files_core_profiled(
+            files,
+            &cache_dir,
+            &cfg,
+            &cancelled,
+            Some(&gpu),
+            None,
+            |progress| {
+                let _ = app_clone.emit("scan-progress", progress);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Background file scan worker failed: {}", e))??;
 
     let _ = app.emit("pipeline-profile-update", &profile_report);
     Ok(items)
@@ -1223,65 +1495,6 @@ pub fn clear_thumbnail_cache(app: AppHandle) -> Result<u64, String> {
     Ok(removed)
 }
 
-pub fn escape_csv_field(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        let escaped = value.replace('"', "\"\"");
-        format!("\"{}\"", escaped)
-    } else {
-        value.to_string()
-    }
-}
-
-pub fn format_csv_report(photos: &[PhotoItem]) -> String {
-    let mut out = String::from(
-        "fileName,path,format,fileSize,width,height,sharpnessScore,brightnessScore,qualityScore,isBlurry,exposureStatus,selectionStatus,decodeSource,error\n",
-    );
-
-    for p in photos {
-        let row = [
-            escape_csv_field(&p.file_name),
-            escape_csv_field(&p.path),
-            escape_csv_field(&p.format),
-            p.file_size.to_string(),
-            p.width.map(|v| v.to_string()).unwrap_or_default(),
-            p.height.map(|v| v.to_string()).unwrap_or_default(),
-            p.sharpness_score.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-            p.brightness_score.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-            p.quality_score.map(|v| format!("{:.1}", v)).unwrap_or_default(),
-            p.is_blurry.to_string(),
-            escape_csv_field(&p.exposure_status),
-            escape_csv_field(&p.selection_status),
-            escape_csv_field(p.decode_source.as_deref().unwrap_or("")),
-            escape_csv_field(p.error.as_deref().unwrap_or("")),
-        ]
-        .join(",");
-        out.push_str(&row);
-        out.push('\n');
-    }
-
-    out
-}
-
-#[tauri::command]
-pub fn export_cull_csv(
-    target_path: String,
-    photos: Vec<PhotoItem>,
-    overwrite: Option<bool>,
-) -> Result<usize, String> {
-    let dest = PathBuf::from(&target_path);
-    if dest.exists() && !overwrite.unwrap_or(false) {
-        return Err("Destination CSV file already exists".into());
-    }
-
-    let csv_content = format_csv_report(&photos);
-    let mut file = File::create(&dest)
-        .map_err(|e| format!("Failed to create CSV file '{}': {}", dest.display(), e))?;
-    file.write_all(csv_content.as_bytes())
-        .map_err(|e| format!("Failed to write CSV report: {}", e))?;
-
-    Ok(photos.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1448,14 +1661,5 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
             let _ = fs::remove_dir_all(cache);
         }
-    }
-
-    #[test]
-    fn test_csv_escaping() {
-        assert_eq!(escape_csv_field("plain.cr2"), "plain.cr2");
-        assert_eq!(
-            escape_csv_field("photo, \"best\".cr2"),
-            "\"photo, \"\"best\"\".cr2\""
-        );
     }
 }

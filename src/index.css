@@ -1,1 +1,161 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: 'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --color-ps-bg: #EAF5FF;
+  --color-ps-bg-soft: #F4F9FF;
+  --color-ps-card: #FFFFFF;
+  --color-ps-blue: #248BE0;
+  --color-ps-blue-hover: #1C77C4;
+  --color-ps-blue-light: #65B5F5;
+  --color-ps-navy: #17324D;
+  --color-ps-text: #243B53;
+  --color-ps-muted: #71869B;
+  --color-ps-success: #22A06B;
+  --color-ps-warning: #E9A23B;
+  --color-ps-error: #DC5555;
+  --color-ps-border: #DCEAF6;
+  --color-ps-border-strong: #B6D5F0;
+
+  --color-ps-success-bg: #EAF8F2;
+  --color-ps-success-border: #BEE8D5;
+  --color-ps-success-text: #176846;
+
+  --color-ps-warn-bg: #FFF8EC;
+  --color-ps-warn-border: #F6DFB8;
+  --color-ps-warn-text: #9A5D0F;
+
+  --color-ps-error-bg: #FFF4F4;
+  --color-ps-error-border: #F5C6C6;
+  --color-ps-error-text: #A62E2E;
+}
+
+:root {
+  color-scheme: light;
+  --ps-shadow: 0 2px 10px rgba(23, 50, 77, 0.04);
+  --ps-scroll-track: #F4F9FF;
+  --ps-scroll-thumb: #C4DCF0;
+  --ps-scroll-thumb-hover: #9CC5E8;
+  --ps-thumb-border: #FFFFFF;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --color-ps-bg: #0C1622;
+  --color-ps-bg-soft: #132133;
+  --color-ps-card: #18293D;
+  --color-ps-blue: #3A99ED;
+  --color-ps-blue-hover: #248BE0;
+  --color-ps-blue-light: #65B5F5;
+  --color-ps-navy: #F0F6FC;
+  --color-ps-text: #D7E5F3;
+  --color-ps-muted: #8FA8C2;
+  --color-ps-success: #26B479;
+  --color-ps-warning: #F0AE4A;
+  --color-ps-error: #E56B6B;
+  --color-ps-border: #253C57;
+  --color-ps-border-strong: #37577C;
+
+  --color-ps-success-bg: #112D26;
+  --color-ps-success-border: #1F5B4A;
+  --color-ps-success-text: #5ED4A1;
+
+  --color-ps-warn-bg: #322614;
+  --color-ps-warn-border: #634820;
+  --color-ps-warn-text: #F2BA5E;
+
+  --color-ps-error-bg: #33191D;
+  --color-ps-error-border: #692D36;
+  --color-ps-error-text: #F28B8B;
+
+  --ps-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  --ps-scroll-track: #0F1B29;
+  --ps-scroll-thumb: #2A4361;
+  --ps-scroll-thumb-hover: #3B5B82;
+  --ps-thumb-border: #18293D;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: var(--color-ps-bg);
+    color: var(--color-ps-text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  input[type='checkbox']:not(:disabled),
+  input[type='radio']:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .ps-card {
+    background-color: var(--color-ps-card);
+    border: 1px solid var(--color-ps-border);
+    border-radius: 14px;
+    box-shadow: var(--ps-shadow);
+  }
+
+  .ps-card-soft {
+    background-color: var(--color-ps-bg-soft);
+    border: 1px solid var(--color-ps-border);
+    border-radius: 12px;
+  }
+}
+
+/* Custom sleek range slider */
+input[type='range'].ps-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  background: var(--color-ps-border);
+  border-radius: 999px;
+  outline: none;
+}
+
+input[type='range'].ps-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--color-ps-blue);
+  border: 2px solid var(--ps-thumb-border);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+  transition: transform 150ms ease, background-color 150ms ease;
+}
+
+input[type='range'].ps-range::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+  background: var(--color-ps-blue-hover);
+}
+
+/* Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--ps-scroll-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ps-scroll-thumb);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ps-scroll-thumb-hover);
+}
